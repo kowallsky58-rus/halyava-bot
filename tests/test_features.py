@@ -6,6 +6,8 @@ from pathlib import Path
 from types import SimpleNamespace as NS
 from unittest.mock import AsyncMock, MagicMock, patch
 
+from aiogram.exceptions import TelegramNetworkError
+from aiogram.methods import SendMessage
 from aiogram.types import Chat, Message, CallbackQuery
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.storage.base import StorageKey
@@ -72,14 +74,48 @@ class Features(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(await self.db.forgive("3"))
         self.assertFalse(await self.db.banned(1))
         await self.strike("4")
-        msg = NS(from_user=NS(id=4), answer=AsyncMock())
+        msg = NS(from_user=NS(id=4), answer=AsyncMock(), bot=self.bot)
         await moderation.unban(msg, NS(args="1"), self.db, self.config)
         self.assertTrue(await self.db.banned(1))
         msg.from_user.id = 99
         await moderation.unban(msg, NS(args="1"), self.db, self.config)
         self.assertFalse(await self.db.banned(1))
+        msg.answer.assert_awaited_with("✅ Пользователь 1 успешно разблокирован")
+        self.bot.send_message.assert_awaited_with(1, moderation.UNBAN_TEXT)
         self.assertFalse(await self.db.forgive("4"))
         self.assertEqual((await self.db.stats(1))[0]["strikes"], 0)
+
+    async def test_shield_and_unban_delivery_after_restart(self):
+        failed = TelegramNetworkError(SendMessage(chat_id=99, text="x"), "offline")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "test.sqlite3"
+            # Original three-column queue can already contain an undelivered alert.
+            with sqlite3.connect(path) as old:
+                old.execute("CREATE TABLE shield_notices(id TEXT PRIMARY KEY,author INTEGER,username TEXT)")
+                old.execute("INSERT INTO shield_notices VALUES('old',1,NULL)")
+            old.close()
+            async with Database(path) as db:
+                await db.register(1, "Автор")
+                await db.block_photo("new", 1, None, "Алина", "Товар")
+                self.bot.send_message.side_effect = failed
+                await moderation.deliver_review(self.bot, db, self.config, "new")
+                self.assertIsNotNone(await db.shield_notice("new"))
+            async with Database(path) as db:
+                self.bot.send_message.side_effect = None
+                self.bot.send_message.return_value = NS(message_id=7)
+                await moderation.deliver_review(self.bot, db, self.config, "old")
+                await moderation.deliver_review(self.bot, db, self.config, "new")
+                self.bot.send_photo.assert_not_awaited()
+                self.assertEqual(await db.review_backlog(), [])
+                self.bot.send_message.side_effect = failed
+                self.assertTrue(await moderation.restore_access(self.bot, db, 1, 7))
+                self.assertEqual(await db.pending_unbans(), [1])
+            async with Database(path) as db:
+                self.bot.send_message.side_effect = None
+                await moderation.notify_unban(self.bot, db, 1)
+                self.bot.send_message.assert_awaited_with(1, moderation.UNBAN_TEXT)
+                self.assertEqual(await db.pending_unbans(), [])
+                self.assertFalse(await db.banned(1))
 
     async def test_photo_report(self):
         await self.db.publish("a", 1, "deal", "Описание", -1001, 7)

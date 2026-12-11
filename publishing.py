@@ -90,7 +90,7 @@ async def publish_preview(callback, state, db, config, bot_name):
         if kind == "deal" and user.id != config.admin_id and config.vision_key:
             verdict = await screen_photo(callback.bot, data["photo"], config)
         if verdict == "BLOCK":
-            await db.block_photo(pid, user.id, user.username)
+            await db.block_photo(pid, user.id, user.username, user.first_name, data["description"])
             await state.clear()
             await deliver_review(callback.bot, db, config, pid)
             result = "🚫 Публикация отклонена фильтром безопасности. Аккаунт заблокирован"

@@ -5,7 +5,7 @@ from contextlib import suppress
 from aiogram import F, Router
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest, TelegramForbiddenError
 from aiogram.filters import Command
-from aiogram.types import CallbackQuery, Message
+from aiogram.types import CallbackQuery, LinkPreviewOptions, Message
 
 import keyboards as kb
 from texts import public_stored_body
@@ -24,16 +24,74 @@ async def guard(handler, event, data):
     return await handler(event, data)
 
 
+UNBAN_TEXT = "✅ Ваш аккаунт разблокирован модератором. Можете снова публиковать находки!"
+
+
+async def notify_unban(bot, db, uid):
+    if not await db.needs_unban_notice(uid):
+        return
+    try:
+        if not await db.banned(uid):
+            await bot.send_message(uid, UNBAN_TEXT)
+    except TelegramForbiddenError:
+        logging.info("Пользователь %s запретил личные сообщения", uid)
+    except TelegramAPIError:
+        logging.warning("Не удалось уведомить о разбане %s", uid)
+        return
+    await db.finish_unban_notice(uid)
+
+
+async def restore_access(bot, db, uid, admin_message=None):
+    async with author_locks[uid % len(author_locks)]:
+        changed = await db.unban(uid, admin_message)
+        if changed:
+            await notify_unban(bot, db, uid)
+        return changed
+
+
+def valid_user_id(arg):
+    return arg.isascii() and arg.isdecimal() and len(arg) <= 19 and 0 < int(arg) < 2**63
+
+
 @router.message(Command("unban"))
 async def unban(message: Message, command, db, config):
     if not message.from_user or message.from_user.id != config.admin_id:
         return await message.answer("Команда доступна только администратору.")
     arg = (command.args or "").strip()
-    if not arg.isdecimal() or len(arg) > 19 or not 0 < int(arg) < 2**63:
+    if not valid_user_id(arg):
         return await message.answer("Использование: /unban <user_id>")
-    if await db.unban(int(arg)):
-        return await message.answer("Блокировка снята, страйки обнулены.")
-    await message.answer("Пользователь не найден или заблокирован при премодерации.")
+    uid = int(arg)
+    changed = await restore_access(message.bot, db, uid)
+    if changed is None:
+        return await message.answer("Пользователь не найден.")
+    if not changed:
+        return await message.answer(f"Пользователь {uid} уже разблокирован.")
+    await message.answer(f"✅ Пользователь {uid} успешно разблокирован")
+
+
+@router.callback_query(F.data.startswith("unban:"))
+async def unban_button(callback: CallbackQuery, db, config):
+    message = callback.message
+    if (callback.from_user.id != config.admin_id or not isinstance(message, Message)
+            or message.chat.id != config.admin_id):
+        return await callback.answer("Только для администратора", show_alert=True)
+    arg = callback.data.partition(":")[2]
+    if not valid_user_id(arg):
+        return await callback.answer("Некорректный ID", show_alert=True)
+    uid = int(arg)
+    changed = await restore_access(callback.bot, db, uid, message.message_id)
+    if not changed and await db.banned(uid):
+        return await callback.answer("Кнопка устарела", show_alert=True)
+    status = f"✅ Пользователь {uid} разблокирован"
+    with suppress(TelegramAPIError):
+        await message.edit_reply_markup(reply_markup=kb.inline(uid, (status, "unban_done")))
+    with suppress(TelegramAPIError):
+        await callback.answer(status)
+
+
+@router.callback_query(F.data.startswith("unban_done:"))
+async def unban_done(callback: CallbackQuery):
+    await callback.answer("Эта разблокировка уже выполнена.")
 
 
 @router.callback_query(F.data.startswith("forgive:"))
@@ -127,9 +185,15 @@ async def deliver_review(bot, db, config, pid):
             shield = await db.shield_notice(pid)
             if shield:
                 username = "@" + shield["username"] if shield["username"] else "без username"
-                await bot.send_message(config.admin_id, f"🚫 Сработал 18+ щит. Автор {username} "
-                                       f"(user_id: {shield['author']}) заблокирован.")
-                await db.mark(pid, "shield_notified")
+                uid = shield["author"]
+                name = " ".join((shield["first_name"] or "Охотник").split()) or "Охотник"
+                title = " ".join((shield["title"] or "Название не сохранено").split())
+                text = (f"🛡 ИИ-щит заблокировал публикацию\n"
+                        f"Автор: {name} ({username}, ID: {uid})\nТовар: {title}")
+                markup = kb.inline(uid, ("🔓 Разбанить пользователя", "unban")) if shield["active"] else None
+                sent = await bot.send_message(config.admin_id, text, reply_markup=markup,
+                                              link_preview_options=LinkPreviewOptions(is_disabled=True))
+                await db.shield_delivered(pid, sent.message_id)
                 return
             if draft and not draft["review_sent"]:
                 photo = await bot.send_photo(config.admin_id, draft["photo"], caption=draft["body"])
@@ -196,6 +260,9 @@ async def apply_decision(bot, db, config, action, draft):
 async def maintain(bot, db, config, bot_name):
     """Retry unfinished deliveries and upgrade keyboards of pre-migration posts."""
     while True:
+        for uid in await db.pending_unbans():
+            async with author_locks[uid % len(author_locks)]:
+                await notify_unban(bot, db, uid)
         for row in await db.review_backlog():
             await deliver_review(bot, db, config, row['id'])
         for row in await db.backlog():

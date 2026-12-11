@@ -129,8 +129,9 @@ class CategoryTests(unittest.IsolatedAsyncioTestCase):
         await moderation.decide_review(self.cb, self.db, config)
         self.assertIsNone(await self.db.draft("a"))
         self.assertIsNone(await self.db.draft("b"))
-        self.assertFalse(await self.db.unban(1))
         self.assertTrue(await self.db.banned(1))
+        self.assertTrue(await self.db.unban(1))
+        self.assertFalse(await self.db.banned(1))
         self.assertEqual((await self.db.stats(1))[0]["xp"], 0)
         self.assertEqual(self.bot.send_photo.await_count, 2)
 
@@ -138,6 +139,7 @@ class CategoryTests(unittest.IsolatedAsyncioTestCase):
     async def test_shield_blocks_experienced_author(self, screen):
         config = NS(channel=-1001, admin_id=99, vision_key="key")
         self.bot.send_photo.side_effect = [NS(chat=NS(id=-1001), message_id=i) for i in [3, 4]]
+        self.bot.send_message.return_value = NS(message_id=12)
         for pid in ("one", "two", "three"):
             await self.submit_deal(pid, config)
         self.assertEqual(screen.await_count, 3)
@@ -152,8 +154,33 @@ class CategoryTests(unittest.IsolatedAsyncioTestCase):
         self.bot.send_message.assert_awaited_once()
         chat, notice = self.bot.send_message.await_args.args
         self.assertEqual(chat, 99)
-        self.assertIn("@anna", notice)
-        self.assertIn("user_id: 1", notice)
+        self.assertEqual(notice, "🛡 ИИ-щит заблокировал публикацию\n"
+                                 "Автор: Алина (@anna, ID: 1)\nТовар: Кеды")
+        options = self.bot.send_message.await_args.kwargs
+        self.assertTrue(options["link_preview_options"].is_disabled)
+        button = options["reply_markup"].inline_keyboard[0][0]
+        self.assertEqual((button.text, button.callback_data), ("🔓 Разбанить пользователя", "unban:1"))
+        self.cb.data = button.callback_data
+        self.cb.message.chat = NS(id=99)
+        await moderation.unban_button(self.cb, self.db, config)
+        self.assertTrue(await self.db.banned(1))
+        self.cb.from_user = NS(id=99)
+        await moderation.unban_button(self.cb, self.db, config)
+        self.assertFalse(await self.db.banned(1))
+        self.bot.send_message.assert_awaited_with(1, moderation.UNBAN_TEXT)
+        status = self.cb.message.edit_reply_markup.await_args.kwargs["reply_markup"].inline_keyboard[0][0]
+        self.assertEqual(status.text, "✅ Пользователь 1 разблокирован")
+        await moderation.unban_button(self.cb, self.db, config)
+        self.assertEqual(self.bot.send_message.await_count, 2)
+        await self.db.block_photo("four", 1, None, "Алина", "Сапоги")
+        await moderation.unban_button(self.cb, self.db, config)
+        self.assertTrue(await self.db.banned(1))
+        self.msg.from_user = NS(id=99)
+        self.msg.bot = self.bot
+        await moderation.unban(self.msg, NS(args="1"), self.db, config)
+        self.assertFalse(await self.db.banned(1))
+        self.msg.answer.assert_awaited_with("✅ Пользователь 1 успешно разблокирован")
+        self.assertEqual(self.bot.send_message.await_count, 3)
 
     @patch("publishing.screen_photo")
     async def test_bypass(self, screen):

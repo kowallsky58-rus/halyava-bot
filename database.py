@@ -45,8 +45,10 @@ CREATE TABLE IF NOT EXISTS quarantine(
 CREATE INDEX IF NOT EXISTS posts_author_kind ON posts(author,kind);
 CREATE TABLE IF NOT EXISTS quarantine_bans(author INTEGER PRIMARY KEY REFERENCES users(id));
 CREATE TABLE IF NOT EXISTS shield_notices(
-    id TEXT PRIMARY KEY, author INTEGER NOT NULL REFERENCES users(id), username TEXT
+    id TEXT PRIMARY KEY, author INTEGER NOT NULL REFERENCES users(id), username TEXT,
+    first_name TEXT, title TEXT, admin_message INTEGER, active INTEGER DEFAULT 1
 );
+CREATE TABLE IF NOT EXISTS unban_notices(author INTEGER PRIMARY KEY REFERENCES users(id));
 CREATE TABLE IF NOT EXISTS approval_notices(post TEXT PRIMARY KEY REFERENCES posts(id));
 CREATE TABLE IF NOT EXISTS votes(
     post TEXT NOT NULL REFERENCES posts(id), voter INTEGER NOT NULL,
@@ -94,6 +96,12 @@ class Database:
                 elif "false_reports" not in {c["name"] for c in cols}:
                     await self.conn.execute(
                         "ALTER TABLE users ADD COLUMN false_reports INTEGER NOT NULL DEFAULT 0")
+                shield_cols = {row["name"] for row in await self.conn.execute_fetchall(
+                    "PRAGMA table_info(shield_notices)")}
+                for name, definition in (("first_name", "TEXT"), ("title", "TEXT"),
+                                         ("admin_message", "INTEGER"), ("active", "INTEGER DEFAULT 1")):
+                    if name not in shield_cols:
+                        await self.conn.execute(f"ALTER TABLE shield_notices ADD COLUMN {name} {definition}")
                 cols = await self.conn.execute_fetchall("PRAGMA table_info(reports)")
                 if "reported_at" not in {c["name"] for c in cols}:
                     # Legacy reports retain their IDs but have no known submission time.
@@ -189,19 +197,22 @@ class Database:
             return True
 
     async def _ban_author(self, uid):
+        await self._close_shield_actions(uid)
+        await self.conn.execute("DELETE FROM unban_notices WHERE author=?", (uid,))
         await self.conn.execute("INSERT OR IGNORE INTO quarantine_bans VALUES(?)", (uid,))
         await self.conn.execute("UPDATE users SET is_banned=1 WHERE id=?", (uid,))
         await self.conn.execute("DELETE FROM quarantine WHERE author=?", (uid,))
 
-    async def block_photo(self, pid, uid, username):
+    async def block_photo(self, pid, uid, username, first_name, title):
         async with self.transaction():
             await self._ban_author(uid)
-            await self.conn.execute("INSERT OR IGNORE INTO shield_notices VALUES(?,?,?)",
-                                    (pid, uid, username))
+            await self.conn.execute("""
+                INSERT INTO shield_notices(id,author,username,first_name,title) VALUES(?,?,?,?,?)
+                """, (pid, uid, username, first_name, title))
 
     async def shield_notice(self, pid):
         async with self.lock:
-            return await self._one("SELECT author,username FROM shield_notices WHERE id=?", pid)
+            return await self._one("SELECT * FROM shield_notices WHERE id=? AND admin_message IS NULL", pid)
 
     async def record_approval(self, draft, sent, body):
         async with self.transaction():
@@ -214,7 +225,7 @@ class Database:
         async with self.lock:
             return await self.conn.execute_fetchall("""
                 SELECT id FROM quarantine WHERE review_sent=0
-                UNION SELECT id FROM shield_notices
+                UNION SELECT id FROM shield_notices WHERE admin_message IS NULL
                 UNION SELECT post FROM approval_notices""")
 
     async def notice_author(self, pid):
@@ -305,14 +316,48 @@ class Database:
                     false_reports=users.false_reports+1""", (pid,))
             return True
 
-    async def unban(self, uid):
+    async def _close_shield_actions(self, uid):
+        # Undelivered alerts are still owed to the admin, even after a manual unban.
+        await self.conn.execute("DELETE FROM shield_notices WHERE author=? AND admin_message IS NOT NULL", (uid,))
+        await self.conn.execute("UPDATE shield_notices SET active=0 WHERE author=?", (uid,))
+
+    async def shield_delivered(self, pid, message_id):
         async with self.transaction():
+            await self.conn.execute("UPDATE shield_notices SET admin_message=? WHERE id=?", (message_id, pid))
+            await self.conn.execute("DELETE FROM shield_notices WHERE id=? AND active=0", (pid,))
+
+    async def unban(self, uid, admin_message=None):
+        async with self.transaction():
+            if admin_message is not None and not await self._one("""
+                    SELECT 1 FROM shield_notices WHERE author=? AND admin_message=? AND active=1
+                    """, uid, admin_message):
+                return False
+            user = await self._one("SELECT is_banned,strikes FROM users WHERE id=?", uid)
+            if not user:
+                return None
+            if not user["is_banned"] and not user["strikes"]:
+                return False
+            await self._close_shield_actions(uid)
+            await self.conn.execute("DELETE FROM quarantine_bans WHERE author=?", (uid,))
             await self.conn.execute("""
                 UPDATE penalties SET active=0 WHERE post IN
                 (SELECT id FROM posts WHERE author=?)""", (uid,))
-            changed = await self.conn.execute(
-                "UPDATE users SET strikes=0,is_banned=0 WHERE id=? AND id NOT IN (SELECT author FROM quarantine_bans)", (uid,))
-            return bool(changed.rowcount)
+            await self.conn.execute("UPDATE users SET strikes=0,is_banned=0 WHERE id=?", (uid,))
+            if user["is_banned"]:
+                await self.conn.execute("INSERT OR IGNORE INTO unban_notices VALUES(?)", (uid,))
+            return True
+
+    async def pending_unbans(self):
+        async with self.lock:
+            return [r[0] for r in await self.conn.execute_fetchall("SELECT author FROM unban_notices")]
+
+    async def needs_unban_notice(self, uid):
+        async with self.lock:
+            return await self._one("SELECT 1 FROM unban_notices WHERE author=?", uid)
+
+    async def finish_unban_notice(self, uid):
+        async with self.transaction():
+            await self.conn.execute("DELETE FROM unban_notices WHERE author=?", (uid,))
 
     async def backlog(self):
         async with self.lock:
@@ -336,9 +381,7 @@ class Database:
 
     async def mark(self, pid, field):
         async with self.transaction():
-            if field == "shield_notified":
-                await self.conn.execute("DELETE FROM shield_notices WHERE id=?", (pid,))
-            elif field == "quarantine_sent":
+            if field == "quarantine_sent":
                 await self.conn.execute("UPDATE quarantine SET review_sent=1 WHERE id=?", (pid,))
             elif field == "approval_notified":
                 await self.conn.execute("DELETE FROM approval_notices WHERE post=?", (pid,))
