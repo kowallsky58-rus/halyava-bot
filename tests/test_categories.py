@@ -12,7 +12,7 @@ from database import Database
 from handlers import moderation, post_deal, request_deal
 from publishing import publish, select_category
 from states import Deal, Search
-from texts import caption
+from texts import CHANNEL_FOOTER, caption
 from pricing import parse_prices
 
 
@@ -20,7 +20,7 @@ class CategoryTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.db = await self.enterAsyncContext(Database(":memory:"))
         self.state = FSMContext(storage=MemoryStorage(), key=StorageKey(bot_id=9, chat_id=1, user_id=1))
-        self.user = NS(id=1, username="anna")
+        self.user = NS(id=1, username="anna", first_name="Алина")
         self.bot = AsyncMock()
         self.msg = MagicMock(spec=Message)
         self.msg.from_user = NS(id=9, username="bot")
@@ -42,8 +42,15 @@ class CategoryTests(unittest.IsolatedAsyncioTestCase):
         for key in keys:
             tag = kb.CATEGORIES[key][1]
             body = caption(dict(category=tag, discount=parse_prices("590 2590"), description="Товар", district="Северо-Западный район",
-                                shop="ТЦ"), "Анна", 0)
-            self.assertEqual(body.splitlines()[-1], tag + " #северозападныйрайон")
+                                shop="ТЦ"), self.user, 0)
+            self.assertEqual(body.splitlines()[-3], tag + " #северозападныйрайон")
+
+    def test_channel_button(self):
+        for markup in (kb.search("a", "bot", 3), kb.reactions("a", 1, 2, 3)):
+            button, = markup.inline_keyboard[-1]
+            self.assertEqual(button.text, "➕ Закинуть скидку / Позвать халяву")
+            self.assertEqual(button.url, "https://t.me/halyava_pridi_pnz_bot")
+            self.assertIsNone(button.callback_data)
 
     async def send_preview(self, expected):
         pid = (await self.state.get_data())["pid"]
@@ -94,6 +101,18 @@ class CategoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await self.db.draft("third"))
         self.assertEqual(self.bot.send_photo.await_count, 5)
         self.assertEqual((await self.db.stats(1))[0]["xp"], 240)
+
+    async def test_publish_legacy_draft_with_private_handle(self):
+        await self.db.register(1, "@anna")
+        await self.db.queue_review("old", 1, "anna", "image",
+                                   "Кеды\nНашёл: 🐣 Новичок @anna\n\n#одежда #центр", None)
+        self.bot.send_photo.return_value = NS(chat=NS(id=-1001), message_id=42)
+        await moderation.apply_decision(self.bot, self.db, NS(channel=-1001, admin_id=99),
+                                        "approve", await self.db.draft("old"))
+        published = self.bot.send_photo.await_args.kwargs["caption"]
+        self.assertIn("Нашёл: 🐣 Новичок Охотник", published)
+        self.assertNotIn("@anna", published)
+        self.assertEqual((await self.db.lookup("old"))["body"], published)
 
     @patch("publishing.screen_photo", return_value=None)
     async def test_rejection_blocks_other_pending_drafts(self, screen):
@@ -151,9 +170,11 @@ class CategoryTests(unittest.IsolatedAsyncioTestCase):
         await select_category(self.cb, self.state, self.db)
         self.assertEqual(await self.state.get_state(), Search.preview.state)
         preview = self.msg.answer.await_args.args[0]
-        self.assertIn("@anna", preview)
+        self.assertIn("Ищет: 🐣 Новичок Алина", preview)
+        self.assertNotIn("@anna", preview)
         self.assertEqual(preview.count("#ищухаляву"), 1)
-        self.assertEqual(preview.splitlines()[-1], "#ищухаляву #одежда")
+        self.assertEqual(preview.splitlines()[-3], "#ищухаляву #одежда")
+        self.assertEqual(preview.splitlines()[-1], CHANNEL_FOOTER)
         await self.send_preview(preview)
         self.assertEqual(self.bot.send_message.await_args.args[1], preview)
 
@@ -179,9 +200,12 @@ class CategoryTests(unittest.IsolatedAsyncioTestCase):
         self.msg.from_user = self.user
         await post_deal.shop(self.msg, self.state, self.db)
         preview = self.msg.answer_photo.await_args.kwargs["caption"]
-        self.assertEqual(preview.splitlines()[-1], "#одежда #арбеково")
+        self.assertEqual(preview.splitlines()[-3], "#одежда #арбеково")
+        self.assertEqual(preview.splitlines()[-1], CHANNEL_FOOTER)
         await self.send_preview(preview)
         self.assertEqual(self.bot.send_photo.await_args.kwargs["caption"], preview)
+        self.assertIn("Нашёл: 🐣 Новичок Алина", preview)
+        self.assertNotIn("@anna", preview)
         self.assertTrue(preview.startswith("🤯 ПРОСТО АНРИЛ ЦЕНА! · Скидка 80%"))
         self.assertIn("500₽ вместо 2500₽ · Экономия 2000₽", preview)
         self.assertEqual((await self.db.stats(1))[0]["xp"], 80)

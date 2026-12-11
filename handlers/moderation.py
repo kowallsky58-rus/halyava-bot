@@ -8,6 +8,7 @@ from aiogram.filters import Command
 from aiogram.types import CallbackQuery, Message
 
 import keyboards as kb
+from texts import public_stored_body
 
 router = Router()
 locks = [asyncio.Lock() for _ in range(64)]
@@ -184,9 +185,10 @@ async def apply_decision(bot, db, config, action, draft):
         return "Отклонено. Автор заблокирован."
     if await db.banned(draft["author"]):
         return "Автор заблокирован"
-    sent = await bot.send_photo(config.channel, draft["photo"], caption=draft["body"],
+    body = public_stored_body(draft["body"], draft["username"])
+    sent = await bot.send_photo(config.channel, draft["photo"], caption=body,
                                 reply_markup=kb.reactions(pid))
-    await db.record_approval(draft, sent)
+    await db.record_approval(draft, sent, body)
     await deliver_review(bot, db, config, pid)
     return "Одобрено и опубликовано."
 

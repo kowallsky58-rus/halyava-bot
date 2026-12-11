@@ -50,7 +50,7 @@ async def show_preview(message, state, db, step, *, user=None):
     xp = await db.register(user.id, name)
     data = await state.get_data()
     pid = secrets.token_hex(10)
-    body = caption(data, name, xp)
+    body = caption(data, user, xp)
     if step == Deal.preview:
         preview = await message.answer_photo(data["photo"], caption=body, reply_markup=kb.preview(pid))
         await state.update_data(photo=preview.photo[-1].file_id)
@@ -84,7 +84,7 @@ async def publish_preview(callback, state, db, config, bot_name):
     if action == "publish":
         name = display(user)
         xp = await db.register(user.id, name)
-        body = caption(data, name, xp)
+        body = caption(data, user, xp)
         kind = "search" if "query" in data else "deal"
         verdict = "ALLOW"
         if kind == "deal" and user.id != config.admin_id and config.vision_key:

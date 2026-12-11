@@ -6,7 +6,7 @@ from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
 from aiogram.types import CallbackQuery, Message
 
 import keyboards as kb
-from texts import promotion
+from texts import promotion, public_stored_body
 from database import ReportDenied
 from handlers.moderation import locks, deliver, request_review
 
@@ -43,7 +43,7 @@ async def vote(callback: CallbackQuery, db, config=None, bot_name=None):
             return await callback.answer(str(error))
         caught, gone, reports = await db.counts(pid)
         # Repeating a vote also repairs the display after a failed Telegram edit.
-        body = post["body"]
+        body = public_stored_body(post["body"])
         if gone >= 3:
             heading, sep, rest = body.partition("\n\n")
             if sep and heading.startswith(("🔥 ИНТЕРЕСНО", "💣 ХАЛЯВА!", "🤯 ПРОСТО АНРИЛ",

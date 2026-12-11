@@ -4,6 +4,7 @@ from unittest.mock import AsyncMock
 
 from aiogram.types import Chat, Message
 
+from texts import CHANNEL_FOOTER
 from database import Database
 from handlers.channel_callbacks import vote
 
@@ -23,5 +24,5 @@ class ChannelTests(unittest.IsolatedAsyncioTestCase):
         bot.send_message.assert_awaited_once()
         self.assertIn("Охотник", bot.send_message.await_args.args[1])
         edits = bot.edit_message_caption.await_args_list
-        self.assertEqual(edits[-2].kwargs["caption"], "Пальто")
-        self.assertEqual(edits[-1].kwargs["caption"], "❌ РАЗОБРАЛИ\n\nПальто")
+        self.assertEqual(edits[-2].kwargs["caption"], "Пальто\n\n" + CHANNEL_FOOTER)
+        self.assertEqual(edits[-1].kwargs["caption"], "❌ РАЗОБРАЛИ\n\nПальто\n\n" + CHANNEL_FOOTER)

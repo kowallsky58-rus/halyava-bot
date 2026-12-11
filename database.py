@@ -203,9 +203,9 @@ class Database:
         async with self.lock:
             return await self._one("SELECT author,username FROM shield_notices WHERE id=?", pid)
 
-    async def record_approval(self, draft, sent):
+    async def record_approval(self, draft, sent, body):
         async with self.transaction():
-            await self._record_post(draft["id"], draft["author"], "deal", draft["body"],
+            await self._record_post(draft["id"], draft["author"], "deal", body,
                                     sent.chat.id, sent.message_id, draft["reward"])
             await self.conn.execute("DELETE FROM quarantine WHERE id=?", (draft["id"],))
             await self.conn.execute("INSERT INTO approval_notices VALUES(?)", (draft["id"],))

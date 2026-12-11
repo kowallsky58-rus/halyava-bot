@@ -4,7 +4,7 @@ import unittest
 from types import SimpleNamespace
 
 from database import Database
-from texts import caption, display, profile, promotion, rank
+from texts import CHANNEL_FOOTER, public_stored_body, caption, display, profile, promotion, rank
 
 
 class TextTests(unittest.TestCase):
@@ -19,10 +19,22 @@ class TextTests(unittest.TestCase):
             self.assertEqual(promotion(low, low+50), "")
 
     def test_name(self):
-        person = SimpleNamespace(username=None, full_name="Анна К.")
-        self.assertIn("🏹 Охотник Анна К.", caption({"query": "Кеды", "category": "#одежда"}, display(person), 150))
-        person.username = "anna"
+        person = SimpleNamespace(first_name="Анна", username="anna", full_name="Анна К.")
+        data = {"query": "Кеды @AnNa в @shop_name", "category": "#одежда"}
+        body = caption(data, person, 150)
+        self.assertIn("Ищет: 🏹 Охотник Анна\n", body)
+        self.assertIn("Кеды Анна в @shop_name", body)
+        for first in (None, " ", "@anna", "t.me/anna"):
+            person.first_name = first
+            self.assertIn("Ищет: 🏹 Охотник Охотник\n", caption(data, person, 150))
         self.assertEqual(display(person), "@anna")
+
+    def test_legacy_public_caption(self):
+        old = "Кеды @anna\nНашёл: 🐣 Новичок @anna\n\n#одежда #центр"
+        clean = "Кеды Охотник\nНашёл: 🐣 Новичок Охотник\n\n#одежда #центр"
+        clean += "\n\n" + CHANNEL_FOOTER
+        self.assertEqual(public_stored_body(old), clean)
+        self.assertEqual(public_stored_body(clean), clean)
 
 
 class StorageTests(unittest.IsolatedAsyncioTestCase):
