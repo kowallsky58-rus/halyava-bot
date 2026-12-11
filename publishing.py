@@ -7,6 +7,8 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import CallbackQuery, Message
 
 import keyboards as kb
+from handlers.moderation import DENIED, author_locks, deliver_review
+from media import screen_photo
 from states import Deal, Search
 from texts import caption, display, promotion
 
@@ -60,6 +62,14 @@ async def show_preview(message, state, db, step, *, user=None):
 
 @router.callback_query(F.data.regexp(r"^(publish|cancel):"))
 async def publish(callback: CallbackQuery, state: FSMContext, db, config, bot_name):
+    uid = callback.from_user.id
+    async with author_locks[uid % len(author_locks)]:
+        if await db.banned(uid):
+            return await callback.answer(DENIED, show_alert=True)
+        return await publish_preview(callback, state, db, config, bot_name)
+
+
+async def publish_preview(callback, state, db, config, bot_name):
     message = callback.message
     user = callback.from_user
     action, pid = callback.data.split(":", 1)
@@ -76,21 +86,35 @@ async def publish(callback: CallbackQuery, state: FSMContext, db, config, bot_na
         xp = await db.register(user.id, name)
         body = caption(data, name, xp)
         kind = "search" if "query" in data else "deal"
-        try:
-            if kind == "deal":
-                sent = await callback.bot.send_photo(config.channel, data["photo"],
-                                                     caption=body, reply_markup=kb.reactions(pid))
-            else:
-                sent = await callback.bot.send_message(
-                    config.channel, body, reply_markup=kb.search(pid, bot_name))
-        except TelegramAPIError:
-            return await message.answer("Не могу подтвердить публикацию 😕 Проверь канал. "
-                                        "Если поста нет, попробуй ещё раз.")
-        await state.clear()
-        before, after = await db.publish(pid, user.id, kind, body, sent.chat.id,
-                                         sent.message_id, discount=data.get("discount"))
-        result = (f"🔥 Уже в канале! +{after - before} XP" + promotion(before, after)
-                  if kind == "deal" else "Запрос в канале! Наводки прилетят сюда 👀")
+        verdict = "ALLOW"
+        if kind == "deal" and user.id != config.admin_id and config.vision_key:
+            verdict = await screen_photo(callback.bot, data["photo"], config)
+        if verdict == "BLOCK":
+            await db.block_photo(pid, user.id, user.username)
+            await state.clear()
+            await deliver_review(callback.bot, db, config, pid)
+            result = "🚫 Публикация отклонена фильтром безопасности. Аккаунт заблокирован"
+        elif verdict is None:
+            await db.queue_review(pid, user.id, user.username, data["photo"], body, data.get("discount"))
+            await state.clear()
+            await deliver_review(callback.bot, db, config, pid)
+            result = "⏳ Автопроверка недоступна. Твой пост сохранён и передан модератору."
+        else:
+            try:
+                if kind == "deal":
+                    sent = await callback.bot.send_photo(config.channel, data["photo"],
+                                                         caption=body, reply_markup=kb.reactions(pid))
+                else:
+                    sent = await callback.bot.send_message(
+                        config.channel, body, reply_markup=kb.search(pid, bot_name))
+            except TelegramAPIError:
+                return await message.answer("Не могу подтвердить публикацию 😕 Проверь канал. "
+                                            "Если поста нет, попробуй ещё раз.")
+            await state.clear()
+            before, after = await db.publish(pid, user.id, kind, body, sent.chat.id,
+                                             sent.message_id, discount=data.get("discount"))
+            result = (f"🔥 Уже в канале! +{after - before} XP" + promotion(before, after)
+                      if kind == "deal" else "Запрос в канале! Наводки прилетят сюда 👀")
     else:
         await state.clear()
     with suppress(TelegramAPIError):

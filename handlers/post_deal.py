@@ -21,7 +21,7 @@ router.message.filter(F.chat.type == "private")
 async def start(message: Message, state: FSMContext, config):
     await state.clear()
     await state.set_state(Deal.photos)
-    notice = ("\nДля подсказки отправлю фото в сервис распознавания. Не снимай личные данные."
+    notice = ("\nСервис распознаёт товар по фото и проверяет снимок при публикации. Не снимай личные данные."
               if config.vision_key else "")
     await message.answer("📸 Пришли 1–2 фото: товар и ценник покрупнее. "
                          "Когда всё загрузится, жми «Дальше»." + notice, reply_markup=kb.cancel)

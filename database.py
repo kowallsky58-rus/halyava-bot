@@ -37,6 +37,17 @@ CREATE TABLE IF NOT EXISTS posts(
     buttons_ready INTEGER NOT NULL DEFAULT 1,
     created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(channel,message)
 );
+CREATE TABLE IF NOT EXISTS quarantine(
+    id TEXT PRIMARY KEY, author INTEGER NOT NULL REFERENCES users(id),
+    username TEXT, photo TEXT NOT NULL, body TEXT NOT NULL, reward INTEGER NOT NULL,
+    review_sent INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS posts_author_kind ON posts(author,kind);
+CREATE TABLE IF NOT EXISTS quarantine_bans(author INTEGER PRIMARY KEY REFERENCES users(id));
+CREATE TABLE IF NOT EXISTS shield_notices(
+    id TEXT PRIMARY KEY, author INTEGER NOT NULL REFERENCES users(id), username TEXT
+);
+CREATE TABLE IF NOT EXISTS approval_notices(post TEXT PRIMARY KEY REFERENCES posts(id));
 CREATE TABLE IF NOT EXISTS votes(
     post TEXT NOT NULL REFERENCES posts(id), voter INTEGER NOT NULL,
     action TEXT NOT NULL CHECK(action IN ('caught','gone')),
@@ -148,12 +159,68 @@ class Database:
         return before, before + amount
 
     async def publish(self, pid, uid, kind, body, channel, message, *, discount=None):
+        reward = discount.reward if discount is not None else 50
         async with self.transaction():
-            await self.conn.execute(
-                "INSERT INTO posts(id,author,kind,body,channel,message,buttons_ready) VALUES(?,?,?,?,?,?,1)",
-                (pid, uid, kind, body, channel, message))
-            reward = discount.reward if discount is not None else 50
-            return await self._award(uid, reward if kind == "deal" else 0)
+            return await self._record_post(pid, uid, kind, body, channel, message, reward)
+
+    async def _record_post(self, pid, uid, kind, body, channel, message, reward):
+        await self.conn.execute(
+            "INSERT INTO posts(id,author,kind,body,channel,message,buttons_ready) VALUES(?,?,?,?,?,?,1)",
+            (pid, uid, kind, body, channel, message))
+        return await self._award(uid, reward if kind == "deal" else 0)
+
+    async def queue_review(self, pid, uid, username, photo, body, discount):
+        async with self.transaction():
+            await self.conn.execute("""
+                INSERT INTO quarantine(id,author,username,photo,body,reward)
+                VALUES(?,?,?,?,?,?) ON CONFLICT(id) DO NOTHING""",
+                (pid, uid, username, photo, body, discount.reward if discount else 50))
+
+    async def draft(self, pid):
+        async with self.lock:
+            return await self._one("SELECT * FROM quarantine WHERE id=?", pid)
+
+    async def reject_drafts(self, pid):
+        async with self.transaction():
+            draft = await self._one("SELECT author FROM quarantine WHERE id=?", pid)
+            if not draft:
+                return False
+            await self._ban_author(draft["author"])
+            return True
+
+    async def _ban_author(self, uid):
+        await self.conn.execute("INSERT OR IGNORE INTO quarantine_bans VALUES(?)", (uid,))
+        await self.conn.execute("UPDATE users SET is_banned=1 WHERE id=?", (uid,))
+        await self.conn.execute("DELETE FROM quarantine WHERE author=?", (uid,))
+
+    async def block_photo(self, pid, uid, username):
+        async with self.transaction():
+            await self._ban_author(uid)
+            await self.conn.execute("INSERT OR IGNORE INTO shield_notices VALUES(?,?,?)",
+                                    (pid, uid, username))
+
+    async def shield_notice(self, pid):
+        async with self.lock:
+            return await self._one("SELECT author,username FROM shield_notices WHERE id=?", pid)
+
+    async def record_approval(self, draft, sent):
+        async with self.transaction():
+            await self._record_post(draft["id"], draft["author"], "deal", draft["body"],
+                                    sent.chat.id, sent.message_id, draft["reward"])
+            await self.conn.execute("DELETE FROM quarantine WHERE id=?", (draft["id"],))
+            await self.conn.execute("INSERT INTO approval_notices VALUES(?)", (draft["id"],))
+
+    async def review_backlog(self):
+        async with self.lock:
+            return await self.conn.execute_fetchall("""
+                SELECT id FROM quarantine WHERE review_sent=0
+                UNION SELECT id FROM shield_notices
+                UNION SELECT post FROM approval_notices""")
+
+    async def notice_author(self, pid):
+        async with self.lock:
+            return await self._one("""
+                SELECT author FROM approval_notices JOIN posts ON posts.id=post WHERE post=?""", pid)
 
     async def lookup(self, pid):
         async with self.lock:
@@ -215,7 +282,7 @@ class Database:
             elif count == 3:
                 await self.conn.execute("""
                     UPDATE users SET xp=xp-100, strikes=strikes+1,
-                        is_banned=(strikes+1>=3) WHERE id=?""", (author,))
+                        is_banned=(strikes+1>=3 OR id IN (SELECT author FROM quarantine_bans)) WHERE id=?""", (author,))
                 await self.conn.execute("""
                     INSERT INTO penalties(post,strike_no,photo)
                     SELECT ?,strikes,? FROM users WHERE id=?""", (pid, photo, author))
@@ -228,7 +295,7 @@ class Database:
             if not changed.rowcount:
                 return False
             await self.conn.execute("""
-                UPDATE users SET xp=xp+100, strikes=strikes-1, is_banned=(strikes-1>=3)
+                UPDATE users SET xp=xp+100, strikes=strikes-1, is_banned=(strikes-1>=3 OR id IN (SELECT author FROM quarantine_bans))
                 WHERE id=(SELECT author FROM posts WHERE id=?)""", (pid,))
             # Channel subscribers may never have opened a private chat with the bot.
             await self.conn.execute("""
@@ -244,7 +311,7 @@ class Database:
                 UPDATE penalties SET active=0 WHERE post IN
                 (SELECT id FROM posts WHERE author=?)""", (uid,))
             changed = await self.conn.execute(
-                "UPDATE users SET strikes=0,is_banned=0 WHERE id=?", (uid,))
+                "UPDATE users SET strikes=0,is_banned=0 WHERE id=? AND id NOT IN (SELECT author FROM quarantine_bans)", (uid,))
             return bool(changed.rowcount)
 
     async def backlog(self):
@@ -269,7 +336,13 @@ class Database:
 
     async def mark(self, pid, field):
         async with self.transaction():
-            if field == "review_sent":
+            if field == "shield_notified":
+                await self.conn.execute("DELETE FROM shield_notices WHERE id=?", (pid,))
+            elif field == "quarantine_sent":
+                await self.conn.execute("UPDATE quarantine SET review_sent=1 WHERE id=?", (pid,))
+            elif field == "approval_notified":
+                await self.conn.execute("DELETE FROM approval_notices WHERE post=?", (pid,))
+            elif field == "review_sent":
                 await self.conn.execute("UPDATE manual_reviews SET sent=1 WHERE post=?", (pid,))
             elif field == "buttons_ready":
                 await self.conn.execute("UPDATE posts SET buttons_ready=1 WHERE id=?", (pid,))

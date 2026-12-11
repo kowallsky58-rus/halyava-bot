@@ -11,7 +11,8 @@ import keyboards as kb
 
 router = Router()
 locks = [asyncio.Lock() for _ in range(64)]
-DENIED = "🚫 Доступ закрыт за 3 страйка"
+author_locks = [asyncio.Lock() for _ in range(64)]
+DENIED = "🚫 Доступ к боту заблокирован"
 
 
 async def guard(handler, event, data):
@@ -31,7 +32,7 @@ async def unban(message: Message, command, db, config):
         return await message.answer("Использование: /unban <user_id>")
     if await db.unban(int(arg)):
         return await message.answer("Блокировка снята, страйки обнулены.")
-    await message.answer("Пользователь не найден.")
+    await message.answer("Пользователь не найден или заблокирован при премодерации.")
 
 
 @router.callback_query(F.data.startswith("forgive:"))
@@ -118,9 +119,83 @@ async def request_review(bot, db, config, pid):
         await db.mark(pid, "review_sent")
 
 
+async def deliver_review(bot, db, config, pid):
+    async with locks[hash(pid) % len(locks)]:
+        draft = await db.draft(pid)
+        try:
+            shield = await db.shield_notice(pid)
+            if shield:
+                username = "@" + shield["username"] if shield["username"] else "без username"
+                await bot.send_message(config.admin_id, f"🚫 Сработал 18+ щит. Автор {username} "
+                                       f"(user_id: {shield['author']}) заблокирован.")
+                await db.mark(pid, "shield_notified")
+                return
+            if draft and not draft["review_sent"]:
+                photo = await bot.send_photo(config.admin_id, draft["photo"], caption=draft["body"])
+                name = "@" + draft["username"] if draft["username"] else "без username"
+                await bot.send_message(config.admin_id, f"Автор: {name} · user_id: {draft['author']}",
+                                       reply_to_message_id=photo.message_id,
+                                       reply_markup=kb.inline(pid, ("✅ Одобрить и в канал", "approve"),
+                                                              ("🚫 Отклонить + Бан", "reject")))
+                await db.mark(pid, "quarantine_sent")
+            author = await db.notice_author(pid)
+            if author:
+                try:
+                    await bot.send_message(author["author"], "🎉 Твой пост одобрен и уже в канале!")
+                except TelegramForbiddenError:
+                    logging.info("Автор %s недоступен", author["author"])
+                await db.mark(pid, "approval_notified")
+        except TelegramAPIError:
+            logging.warning("Не удалось доставить сообщение премодерации %s", pid)
+
+
+@router.callback_query(F.data.regexp(r"^(approve|reject):"))
+async def decide_review(callback: CallbackQuery, db, config):
+    message = callback.message
+    if (callback.from_user.id != config.admin_id or not isinstance(message, Message)
+            or message.chat.id != config.admin_id):
+        return await callback.answer("Только для администратора", show_alert=True)
+    action, pid = callback.data.split(":", 1)
+    # Both buttons are handled in the same admin chat, serialized by SimpleEventIsolation.
+    draft = await db.draft(pid)
+    if not draft:
+        status = "Заявка уже закрыта."
+    else:
+        async with author_locks[draft["author"] % len(author_locks)]:
+            # A simultaneous Vision block removes all pending drafts for this author.
+            draft = await db.draft(pid)
+            if draft:
+                try:
+                    status = await apply_decision(callback.bot, db, config, action, draft)
+                except TelegramAPIError:
+                    return await callback.answer("Не удалось подтвердить отправку. Проверь канал.", show_alert=True)
+            else:
+                status = "Заявка уже закрыта."
+    with suppress(TelegramAPIError):
+        await callback.answer(status)
+    with suppress(TelegramAPIError):
+        await message.edit_text(f"{message.text or ''}\n{status}")
+
+
+async def apply_decision(bot, db, config, action, draft):
+    pid = draft['id']
+    if action == "reject":
+        await db.reject_drafts(pid)
+        return "Отклонено. Автор заблокирован."
+    if await db.banned(draft["author"]):
+        return "Автор заблокирован"
+    sent = await bot.send_photo(config.channel, draft["photo"], caption=draft["body"],
+                                reply_markup=kb.reactions(pid))
+    await db.record_approval(draft, sent)
+    await deliver_review(bot, db, config, pid)
+    return "Одобрено и опубликовано."
+
+
 async def maintain(bot, db, config, bot_name):
     """Retry unfinished deliveries and upgrade keyboards of pre-migration posts."""
     while True:
+        for row in await db.review_backlog():
+            await deliver_review(bot, db, config, row['id'])
         for row in await db.backlog():
             pid = row["id"]
             async with locks[hash(pid) % len(locks)]:
