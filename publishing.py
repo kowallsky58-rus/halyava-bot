@@ -1,0 +1,98 @@
+import secrets
+from contextlib import suppress
+
+from aiogram import F, Router
+from aiogram.exceptions import TelegramAPIError
+from aiogram.fsm.context import FSMContext
+from aiogram.types import CallbackQuery, Message
+
+import keyboards as kb
+from states import Deal, Search
+from texts import caption, display, promotion
+
+router = Router()
+
+
+async def ask_category(message, state, step):
+    prompt = await message.answer("Выбери категорию 👇", reply_markup=kb.categories())
+    await state.update_data(category_message=prompt.message_id)
+    await state.set_state(step)
+
+
+@router.callback_query(F.data.startswith("category:"))
+async def select_category(callback: CallbackQuery, state: FSMContext, db):
+    message = callback.message
+    step = await state.get_state()
+    key = callback.data.split(":", 1)[1]
+    if (step not in (Deal.category.state, Search.category.state)
+            or not isinstance(message, Message) or message.chat.id != callback.from_user.id
+            or message.message_id != (await state.get_data()).get("category_message")
+            or key not in kb.CATEGORIES):
+        return await callback.answer("Эта кнопка уже неактуальна")
+    label, tag = kb.CATEGORIES[key]
+    with suppress(TelegramAPIError):
+        await callback.answer()
+    await state.update_data(category=tag)
+    if step == Deal.category.state:
+        await message.answer("В каком районе ловить скидку?", reply_markup=kb.areas)
+        await state.set_state(Deal.district)
+    else:
+        await show_preview(message, state, db, Search.preview, user=callback.from_user)
+    with suppress(TelegramAPIError):
+        await message.edit_text(f"Категория: {label}")
+
+
+async def show_preview(message, state, db, step, *, user=None):
+    user = user or message.from_user
+    name = display(user)
+    xp = await db.register(user.id, name)
+    data = await state.get_data()
+    pid = secrets.token_hex(10)
+    body = caption(data, name, xp)
+    if step == Deal.preview:
+        preview = await message.answer_photo(data["photo"], caption=body, reply_markup=kb.preview(pid))
+        await state.update_data(photo=preview.photo[-1].file_id)
+    else:
+        await message.answer(body, reply_markup=kb.preview(pid))
+    await state.update_data(pid=pid)
+    await state.set_state(step)
+
+
+@router.callback_query(F.data.regexp(r"^(publish|cancel):"))
+async def publish(callback: CallbackQuery, state: FSMContext, db, config, bot_name):
+    message = callback.message
+    user = callback.from_user
+    action, pid = callback.data.split(":", 1)
+    data = await state.get_data()
+    if (not isinstance(message, Message) or message.chat.id != user.id
+            or pid != data.get("pid") or await state.get_state() not in
+            (Deal.preview.state, Search.preview.state)):
+        return await callback.answer("Этот черновик уже закрыт 👋")
+    with suppress(TelegramAPIError):
+        await callback.answer()
+    result = "Отменили, в канал ничего не ушло 👍"
+    if action == "publish":
+        name = display(user)
+        xp = await db.register(user.id, name)
+        body = caption(data, name, xp)
+        kind = "search" if "query" in data else "deal"
+        try:
+            if kind == "deal":
+                sent = await callback.bot.send_photo(config.channel, data["photo"],
+                                                     caption=body, reply_markup=kb.reactions(pid))
+            else:
+                sent = await callback.bot.send_message(
+                    config.channel, body, reply_markup=kb.search(pid, bot_name))
+        except TelegramAPIError:
+            return await message.answer("Не могу подтвердить публикацию 😕 Проверь канал. "
+                                        "Если поста нет, попробуй ещё раз.")
+        await state.clear()
+        before, after = await db.publish(pid, user.id, kind, body, sent.chat.id,
+                                         sent.message_id, discount=data.get("discount"))
+        result = (f"🔥 Уже в канале! +{after - before} XP" + promotion(before, after)
+                  if kind == "deal" else "Запрос в канале! Наводки прилетят сюда 👀")
+    else:
+        await state.clear()
+    with suppress(TelegramAPIError):
+        await message.edit_reply_markup(reply_markup=None)
+    await message.answer(result, reply_markup=kb.menu)

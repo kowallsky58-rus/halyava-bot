@@ -1,0 +1,277 @@
+import asyncio
+import sqlite3
+from contextlib import asynccontextmanager
+
+import aiosqlite
+from time import time
+
+from texts import RANKS
+
+
+class ReportDenied(ValueError):
+    """A restriction on reporting, shown as a Telegram alert."""
+
+
+REPORT_LIMIT = "Лимит жалоб на сегодня исчерпан (максимум 3 в сутки)"
+REPORT_DISABLED = "Доступ к жалобам отключен за ложные срабатывания"
+PRO_XP = RANKS[2][0]
+
+
+USERS = """
+CREATE TABLE IF NOT EXISTS users(
+    id INTEGER PRIMARY KEY, name TEXT NOT NULL,
+    xp INTEGER NOT NULL DEFAULT 0,
+    false_reports INTEGER NOT NULL DEFAULT 0 CHECK(false_reports >= 0),
+    strikes INTEGER NOT NULL DEFAULT 0 CHECK(strikes >= 0),
+    is_banned INTEGER NOT NULL DEFAULT 0 CHECK(is_banned IN (0,1))
+)
+"""
+
+SCHEMA = """
+
+PRAGMA journal_mode = WAL;
+CREATE TABLE IF NOT EXISTS posts(
+    id TEXT PRIMARY KEY, author INTEGER NOT NULL REFERENCES users(id),
+    kind TEXT NOT NULL CHECK(kind IN ('deal','search')), body TEXT NOT NULL,
+    channel INTEGER NOT NULL, message INTEGER NOT NULL,
+    buttons_ready INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(channel,message)
+);
+CREATE TABLE IF NOT EXISTS votes(
+    post TEXT NOT NULL REFERENCES posts(id), voter INTEGER NOT NULL,
+    action TEXT NOT NULL CHECK(action IN ('caught','gone')),
+    PRIMARY KEY(post,voter)
+);
+CREATE TABLE IF NOT EXISTS reports(
+    post TEXT NOT NULL REFERENCES posts(id), reporter INTEGER NOT NULL,
+    reported_at REAL,
+    PRIMARY KEY(post, reporter)
+);
+CREATE TABLE IF NOT EXISTS manual_reviews(
+    post TEXT PRIMARY KEY REFERENCES posts(id),
+    sent INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS penalties(
+    post TEXT PRIMARY KEY REFERENCES posts(id), strike_no INTEGER NOT NULL,
+    active INTEGER NOT NULL DEFAULT 1, photo TEXT,
+    deleted INTEGER DEFAULT 0, notified INTEGER DEFAULT 0, reviewed_msg INTEGER DEFAULT 0
+);
+"""
+
+
+class Database:
+    def __init__(self, path):
+        self.path = path
+        self.lock = asyncio.Lock()
+
+    async def __aenter__(self):
+        self.conn = await aiosqlite.connect(self.path)
+        self.conn.row_factory = sqlite3.Row
+        try:
+            await self.conn.executescript(SCHEMA)
+            # Rebuild the old users table to remove CHECK(xp >= 0).
+            await self.conn.execute("PRAGMA foreign_keys=OFF")
+            async with self.transaction():
+                await self.conn.execute(USERS)
+                cols = await self.conn.execute_fetchall("PRAGMA table_info(users)")
+                if "strikes" not in {c["name"] for c in cols}:
+                    await self.conn.execute(USERS.replace("users(", "users_new("))
+                    await self.conn.execute(
+                        "INSERT INTO users_new(id,name,xp) SELECT id,name,xp FROM users")
+                    await self.conn.execute("DROP TABLE users")
+                    await self.conn.execute("ALTER TABLE users_new RENAME TO users")
+                elif "false_reports" not in {c["name"] for c in cols}:
+                    await self.conn.execute(
+                        "ALTER TABLE users ADD COLUMN false_reports INTEGER NOT NULL DEFAULT 0")
+                cols = await self.conn.execute_fetchall("PRAGMA table_info(reports)")
+                if "reported_at" not in {c["name"] for c in cols}:
+                    # Legacy reports retain their IDs but have no known submission time.
+                    await self.conn.execute("ALTER TABLE reports ADD COLUMN reported_at REAL")
+                await self.conn.execute(
+                    "CREATE INDEX IF NOT EXISTS report_window ON reports(reporter,reported_at)")
+                await self.conn.execute("CREATE INDEX IF NOT EXISTS leaderboard ON users(xp DESC,id)")
+                cols = await self.conn.execute_fetchall("PRAGMA table_info(posts)")
+                if "buttons_ready" not in {c["name"] for c in cols}:
+                    await self.conn.execute(
+                        "ALTER TABLE posts ADD COLUMN buttons_ready INTEGER NOT NULL DEFAULT 0")
+                if await self._one("PRAGMA foreign_key_check"):
+                    raise sqlite3.IntegrityError("Нарушены связи в базе")
+            await self.conn.execute("PRAGMA foreign_keys=ON")
+        except BaseException:
+            await self.conn.close()
+            raise
+        return self
+
+    async def __aexit__(self, *args):
+        await self.conn.close()
+
+    @asynccontextmanager
+    async def transaction(self):
+        async with self.lock:
+            try:
+                await self.conn.execute("BEGIN IMMEDIATE")
+                yield
+                await self.conn.commit()
+            except BaseException:
+                await self.conn.rollback()
+                raise
+
+    async def _one(self, sql, *args):
+        rows = await self.conn.execute_fetchall(sql, args)
+        return rows[0] if rows else None
+
+    async def register(self, uid, name):
+        async with self.transaction():
+            await self.conn.execute(
+                """INSERT INTO users(id,name) VALUES(?,?)
+                   ON CONFLICT(id) DO UPDATE SET name=excluded.name""", (uid, name))
+            return (await self._one("SELECT xp FROM users WHERE id=?", uid))[0]
+
+    async def stats(self, uid):
+        async with self.lock:
+            user = await self._one("SELECT * FROM users WHERE id=?", uid)
+            pos = await self._one(
+                "SELECT 1+COUNT(*) FROM users WHERE xp>? OR (xp=? AND id<?)",
+                user["xp"], user["xp"], uid)
+            top = await self.conn.execute_fetchall(
+                "SELECT * FROM users ORDER BY xp DESC,id LIMIT 5")
+            deals = await self._one(
+                "SELECT COUNT(*) FROM posts WHERE author=? AND kind='deal'", uid)
+            catches = await self._one(
+                """SELECT COUNT(*) FROM votes JOIN posts ON post=posts.id
+                   WHERE author=? AND action='caught'""", uid)
+            return user, pos[0], top, deals[0], catches[0]
+
+    async def _award(self, uid, amount):
+        before = (await self._one("SELECT xp FROM users WHERE id=?", uid))[0]
+        await self.conn.execute("UPDATE users SET xp=xp+? WHERE id=?", (amount, uid))
+        return before, before + amount
+
+    async def publish(self, pid, uid, kind, body, channel, message, *, discount=None):
+        async with self.transaction():
+            await self.conn.execute(
+                "INSERT INTO posts(id,author,kind,body,channel,message,buttons_ready) VALUES(?,?,?,?,?,?,1)",
+                (pid, uid, kind, body, channel, message))
+            reward = discount.reward if discount is not None else 50
+            return await self._award(uid, reward if kind == "deal" else 0)
+
+    async def lookup(self, pid):
+        async with self.lock:
+            return await self._one("SELECT * FROM posts WHERE id=? AND id NOT IN (SELECT post FROM penalties)", pid)
+
+    async def vote(self, pid, voter, action):
+        async with self.transaction():
+            post = await self._one("SELECT * FROM posts WHERE id=? AND kind='deal' AND id NOT IN (SELECT post FROM penalties)", pid)
+            if not post or post["author"] == voter:
+                raise ValueError("За свою находку голосовать нельзя 🙃")
+            cursor = await self.conn.execute(
+                "INSERT INTO votes VALUES(?,?,?) ON CONFLICT(post,voter) DO NOTHING",
+                (pid, voter, action))
+            awarded = None
+            if cursor.rowcount and action == "caught":
+                awarded = await self._award(post["author"], 100)
+            counts = await self._one(
+                "SELECT SUM(action='caught'), SUM(action='gone') FROM votes WHERE post=?", pid)
+            return bool(cursor.rowcount), counts[0], counts[1], awarded
+
+    async def banned(self, uid):
+        async with self.lock:
+            row = await self._one("SELECT is_banned FROM users WHERE id=?", uid)
+            return bool(row and row[0])
+
+    async def counts(self, pid):
+        async with self.lock:
+            return tuple(await self._one("""
+                SELECT COUNT(*) FILTER (WHERE action='caught'),
+                       COUNT(*) FILTER (WHERE action='gone'),
+                       (SELECT COUNT(*) FROM reports WHERE post=?)
+                FROM votes WHERE post=?""", pid, pid))
+
+    async def report(self, pid, uid, photo=None):
+        async with self.transaction():
+            reporter = await self._one("SELECT false_reports FROM users WHERE id=?", uid)
+            if reporter and reporter["false_reports"] >= 2:
+                raise ReportDenied(REPORT_DISABLED)
+            now = time()
+            recent = await self._one(
+                "SELECT COUNT(*) FROM reports WHERE reporter=? AND reported_at>?", uid, now-86400)
+            if recent[0] >= 3:
+                raise ReportDenied(REPORT_LIMIT)
+            post = await self._one(
+                "SELECT author,xp FROM posts JOIN users ON users.id=posts.author WHERE posts.id=?", pid)
+            if not post or await self._one("SELECT 1 FROM penalties WHERE post=?", pid):
+                raise ValueError("Пост уже удалён")
+            author = post["author"]
+            if author == uid:
+                raise ValueError("Нельзя пожаловаться на свой пост")
+            added = await self.conn.execute(
+                "INSERT INTO reports(post,reporter,reported_at) VALUES(?,?,?) ON CONFLICT DO NOTHING",
+                (pid, uid, now))
+            if not added.rowcount:
+                raise ValueError("Твоя жалоба уже учтена")
+            count = (await self._one("SELECT COUNT(*) FROM reports WHERE post=?", pid))[0]
+            if count == 3 and post["xp"] >= PRO_XP:
+                await self.conn.execute("INSERT INTO manual_reviews(post) VALUES(?)", (pid,))
+            elif count == 3:
+                await self.conn.execute("""
+                    UPDATE users SET xp=xp-100, strikes=strikes+1,
+                        is_banned=(strikes+1>=3) WHERE id=?""", (author,))
+                await self.conn.execute("""
+                    INSERT INTO penalties(post,strike_no,photo)
+                    SELECT ?,strikes,? FROM users WHERE id=?""", (pid, photo, author))
+            return count
+
+    async def forgive(self, pid):
+        async with self.transaction():
+            changed = await self.conn.execute(
+                "UPDATE penalties SET active=0 WHERE post=? AND active=1", (pid,))
+            if not changed.rowcount:
+                return False
+            await self.conn.execute("""
+                UPDATE users SET xp=xp+100, strikes=strikes-1, is_banned=(strikes-1>=3)
+                WHERE id=(SELECT author FROM posts WHERE id=?)""", (pid,))
+            # Channel subscribers may never have opened a private chat with the bot.
+            await self.conn.execute("""
+                INSERT INTO users(id,name,xp,false_reports)
+                SELECT reporter,'Участник',-50,1 FROM reports WHERE post=?
+                ON CONFLICT(id) DO UPDATE SET xp=users.xp-50,
+                    false_reports=users.false_reports+1""", (pid,))
+            return True
+
+    async def unban(self, uid):
+        async with self.transaction():
+            await self.conn.execute("""
+                UPDATE penalties SET active=0 WHERE post IN
+                (SELECT id FROM posts WHERE author=?)""", (uid,))
+            changed = await self.conn.execute(
+                "UPDATE users SET strikes=0,is_banned=0 WHERE id=?", (uid,))
+            return bool(changed.rowcount)
+
+    async def backlog(self):
+        async with self.lock:
+            return await self.conn.execute_fetchall("""
+                SELECT id FROM posts WHERE buttons_ready=0 AND id NOT IN (SELECT post FROM penalties)
+                UNION SELECT post FROM manual_reviews WHERE sent=0
+                UNION SELECT post FROM penalties WHERE deleted=0 OR
+                    (active=1 AND (notified=0 OR reviewed_msg=0))""")
+
+    async def pending_review(self, pid):
+        async with self.lock:
+            return await self._one("""
+                SELECT channel,message FROM posts JOIN manual_reviews ON posts.id=post
+                WHERE post=? AND sent=0""", pid)
+
+    async def case(self, pid):
+        async with self.lock:
+            return await self._one("""
+                SELECT p.*,s.*,u.name FROM posts p JOIN penalties s ON s.post=p.id
+                JOIN users u ON u.id=p.author WHERE p.id=?""", pid)
+
+    async def mark(self, pid, field):
+        async with self.transaction():
+            if field == "review_sent":
+                await self.conn.execute("UPDATE manual_reviews SET sent=1 WHERE post=?", (pid,))
+            elif field == "buttons_ready":
+                await self.conn.execute("UPDATE posts SET buttons_ready=1 WHERE id=?", (pid,))
+            elif field in ("deleted", "notified", "reviewed_msg"):
+                await self.conn.execute(f"UPDATE penalties SET {field}=1 WHERE post=?", (pid,))
