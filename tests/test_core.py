@@ -47,9 +47,9 @@ class StorageTests(unittest.IsolatedAsyncioTestCase):
         with self.assertRaises(ValueError):
             await self.db.vote("a", 1, "caught")
         self.assertEqual(await self.db.vote("a", 2, "caught"), (True, 1, 0, (50, 150)))
-        self.assertEqual(await self.db.vote("a", 2, "gone"), (False, 1, 0, None))
+        self.assertEqual(await self.db.vote("a", 2, "gone"), (True, 1, 1, None))
         for uid in (3, 4, 5):
-            self.assertEqual((await self.db.vote("a", uid, "gone"))[2], uid-2)
+            self.assertEqual((await self.db.vote("a", uid, "gone"))[2], min(3, uid-1))
         self.assertEqual((await self.db.vote("a", 5, "gone"))[2], 3)
         stats = await self.db.stats(1)
         self.assertEqual(stats[3:], (1, 1))

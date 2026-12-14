@@ -110,6 +110,7 @@ class MaxTests(unittest.IsolatedAsyncioTestCase):
         await self.mx.forward(row)
         self.assertEqual((await self.db._one("SELECT mid FROM max_outbox"))[0], "mx1")
         self.tg.send_message.assert_awaited_once()
+        self.assertEqual((await self.db.lookup("pid"))["max_message_id"], "mx1")
 
     async def test_discovery(self):
         self.mx.config = Config("tg", -1001, "key", 77, max_bot_token="max")

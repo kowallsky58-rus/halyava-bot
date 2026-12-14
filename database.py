@@ -14,6 +14,7 @@ class ReportDenied(ValueError):
 
 REPORT_LIMIT = "Лимит жалоб на сегодня исчерпан (максимум 3 в сутки)"
 REPORT_DISABLED = "Доступ к жалобам отключен за ложные срабатывания"
+GONE_LIMIT = 3
 PRO_XP = RANKS[2][0]
 
 
@@ -59,7 +60,7 @@ CREATE TABLE IF NOT EXISTS approval_notices(post TEXT PRIMARY KEY REFERENCES pos
 CREATE TABLE IF NOT EXISTS votes(
     post TEXT NOT NULL REFERENCES posts(id), voter INTEGER NOT NULL,
     action TEXT NOT NULL CHECK(action IN ('caught','gone')),
-    PRIMARY KEY(post,voter)
+    PRIMARY KEY(post,voter,action)
 );
 CREATE TABLE IF NOT EXISTS reports(
     post TEXT NOT NULL REFERENCES posts(id), reporter INTEGER NOT NULL,
@@ -121,6 +122,28 @@ class Database:
                 if "buttons_ready" not in {c["name"] for c in cols}:
                     await self.conn.execute(
                         "ALTER TABLE posts ADD COLUMN buttons_ready INTEGER NOT NULL DEFAULT 0")
+                names = {c["name"] for c in cols}
+                if "tg_message_id" not in names:
+                    await self.conn.execute("ALTER TABLE posts ADD COLUMN tg_message_id INTEGER")
+                    await self.conn.execute("UPDATE posts SET tg_message_id=message")
+                if "max_message_id" not in names:
+                    await self.conn.execute("ALTER TABLE posts ADD COLUMN max_message_id TEXT")
+                    await self.conn.execute("""UPDATE posts SET max_message_id=(
+                        SELECT mid FROM max_outbox WHERE post=posts.id)""")
+                if "max_dirty" not in names:
+                    await self.conn.execute("ALTER TABLE posts ADD COLUMN max_dirty INTEGER DEFAULT 0")
+                    await self.conn.execute("""UPDATE posts SET buttons_ready=0,max_dirty=1
+                        WHERE id IN (SELECT post FROM votes GROUP BY post
+                        HAVING SUM(action='caught')>=2 OR SUM(action='gone')>=?)""", (GONE_LIMIT,))
+                vote_cols = await self.conn.execute_fetchall("PRAGMA table_info(votes)")
+                if not any(c["name"] == "action" and c["pk"] for c in vote_cols):
+                    await self.conn.execute("ALTER TABLE votes RENAME TO votes_old")
+                    await self.conn.execute("""CREATE TABLE votes(
+                        post TEXT NOT NULL REFERENCES posts(id), voter INTEGER NOT NULL,
+                        action TEXT NOT NULL CHECK(action IN ('caught','gone')),
+                        PRIMARY KEY(post,voter,action))""")
+                    await self.conn.execute("INSERT INTO votes SELECT post,voter,action FROM votes_old")
+                    await self.conn.execute("DROP TABLE votes_old")
                 await self.conn.execute("""CREATE VIEW IF NOT EXISTS platform_users AS
                     SELECT CASE WHEN id<0 THEN 'max' ELSE 'tg' END AS platform,
                     abs(id) AS external_id, users.* FROM users""")
@@ -184,8 +207,8 @@ class Database:
 
     async def _record_post(self, pid, uid, kind, body, channel, message, reward, photo, mid):
         await self.conn.execute(
-            "INSERT INTO posts(id,author,kind,body,channel,message,buttons_ready) VALUES(?,?,?,?,?,?,1)",
-            (pid, uid, kind, body, channel, message))
+            "INSERT INTO posts(id,author,kind,body,channel,message,buttons_ready,tg_message_id,max_message_id) "
+            "VALUES(?,?,?,?,?,?,1,?,?)", (pid, uid, kind, body, channel, message, message, mid))
         if self.max_client is not None:
             await self.conn.execute("INSERT INTO max_outbox(post,photo,mid) VALUES(?,?,?)",
                                     (pid, None if mid else photo, mid))
@@ -257,15 +280,25 @@ class Database:
             post = await self._one("SELECT * FROM posts WHERE id=? AND kind='deal' AND id NOT IN (SELECT post FROM penalties)", pid)
             if not post or post["author"] == voter:
                 raise ValueError("За свою находку голосовать нельзя 🙃")
+            if await self._closed(pid):
+                counts = await self._one("SELECT SUM(action='caught'), SUM(action='gone') FROM votes WHERE post=?", pid)
+                return False, *counts, None
             cursor = await self.conn.execute(
-                "INSERT INTO votes VALUES(?,?,?) ON CONFLICT(post,voter) DO NOTHING",
+                "INSERT INTO votes VALUES(?,?,?) ON CONFLICT(post,voter,action) DO NOTHING",
                 (pid, voter, action))
             awarded = None
             if cursor.rowcount and action == "caught":
                 awarded = await self._award(post["author"], 100)
             counts = await self._one(
                 "SELECT SUM(action='caught'), SUM(action='gone') FROM votes WHERE post=?", pid)
+            if cursor.rowcount:
+                changed = (action == "caught" and counts[0] >= 2) or counts[1] >= GONE_LIMIT
+                await self.conn.execute("""UPDATE posts SET buttons_ready=0,
+                    max_dirty=max_dirty OR ? WHERE id=?""", (changed, pid))
             return bool(cursor.rowcount), counts[0], counts[1], awarded
+
+    async def _closed(self, pid):
+        return (await self._one("SELECT COUNT(*) FROM votes WHERE post=? AND action='gone'", pid))[0] >= GONE_LIMIT
 
     async def banned(self, uid):
         async with self.lock:
@@ -282,6 +315,8 @@ class Database:
 
     async def report(self, pid, uid, photo=None):
         async with self.transaction():
+            if await self._closed(pid):
+                raise ValueError("Акция уже закрыта")
             reporter = await self._one("SELECT false_reports FROM users WHERE id=?", uid)
             if reporter and reporter["false_reports"] >= 2:
                 raise ReportDenied(REPORT_DISABLED)
@@ -377,7 +412,7 @@ class Database:
     async def backlog(self):
         async with self.lock:
             return await self.conn.execute_fetchall("""
-                SELECT id FROM posts WHERE buttons_ready=0 AND id NOT IN (SELECT post FROM penalties)
+                SELECT id FROM posts WHERE (buttons_ready=0 OR (max_dirty=1 AND max_message_id IS NOT NULL)) AND id NOT IN (SELECT post FROM penalties)
                 UNION SELECT post FROM manual_reviews WHERE sent=0
                 UNION SELECT post FROM penalties WHERE deleted=0 OR
                     (active=1 AND (notified=0 OR reviewed_msg=0))""")
@@ -402,6 +437,8 @@ class Database:
                 await self.conn.execute("DELETE FROM approval_notices WHERE post=?", (pid,))
             elif field == "review_sent":
                 await self.conn.execute("UPDATE manual_reviews SET sent=1 WHERE post=?", (pid,))
+            elif field == "max_ready":
+                await self.conn.execute("UPDATE posts SET max_dirty=0 WHERE id=?", (pid,))
             elif field == "buttons_ready":
                 await self.conn.execute("UPDATE posts SET buttons_ready=1 WHERE id=?", (pid,))
             elif field in ("deleted", "notified", "reviewed_msg"):

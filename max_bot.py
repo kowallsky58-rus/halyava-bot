@@ -12,7 +12,9 @@ from PIL import Image
 import keyboards as kb
 import media
 from delivery import broadcast, max_text, notify, DeliveryError
-from handlers.moderation import DENIED, author_locks, deliver_review
+from database import GONE_LIMIT
+from reactions import refresh, reward_notice
+from handlers.moderation import locks, DENIED, author_locks, deliver_review
 from max_api import MaxAPI, MaxError
 from pricing import AMOUNT, Discount, kopecks
 from texts import caption, profile, promotion, public_name
@@ -32,6 +34,49 @@ class MaxBot(MaxAPI):
         self.bot = bot
         self.bot_name = bot_name
         self.states = {}
+        self.edit_lock = asyncio.Lock()
+        self.next_edit = 0
+
+    async def edit_deal(self, mid, text, closed):
+        payload = {"text": text}
+        if closed:
+            # Replacing the keyboard also replaces attachments. Retain the image.
+            message = await self.request("GET", f"/messages/{mid}")
+            images = []
+            for item in message["body"].get("attachments") or []:
+                if item["type"] == "image":
+                    src = item["payload"]
+                    key = "token" if src.get("token") else "url"
+                    images.append({"type": "image", "payload": {key: src[key]}})
+            if not images:
+                raise MaxError("Нет фото для обновления")
+            payload["attachments"] = images
+        async with self.edit_lock:
+            await asyncio.sleep(max(0, self.next_edit - monotonic()))
+            self.next_edit = monotonic() + 0.55
+            await self.request("PUT", "/messages", payload, message_id=mid)
+
+    async def reaction(self, cb, uid, mid):
+        action, pid = cb["payload"].split(":", 1)
+        async def answer(text):
+            with suppress(Exception):
+                await self.request("POST", "/answers", {"notification": text},
+                                   callback_id=cb["callback_id"])
+        async with locks[hash(pid) % len(locks)]:
+            post = await self.db.lookup(pid)
+            if not post or not mid or mid != post["max_message_id"] or post["kind"] != "deal":
+                return await answer("Открой оригинал поста")
+            if await self.db.banned(-uid):
+                return await answer(DENIED)
+            if (await self.db.counts(pid))[1] >= GONE_LIMIT:
+                return await answer("Акция уже закрыта")
+            try:
+                added, _, _, award = await self.db.vote(pid, -uid, action)
+            except ValueError as exc:
+                return await answer(str(exc))
+            await answer("Голос принят" if added else "Твой голос уже учтён")
+            await refresh(self.bot, self.db, pid)
+        await reward_notice(self.bot, self.db, post, award)
 
     async def send_post(self, pid, body, photo):
         cid = await self.resolve()
@@ -39,21 +84,31 @@ class MaxBot(MaxAPI):
         if photo:
             raw = photo.data if hasattr(photo, "data") else (await self.bot.download(photo)).getvalue()
             image = await self.upload(raw)
-        buttons = [] if photo else [("👀 Я видел это!", "tip:" + pid)]
+        buttons = [("🔥 Поймал халяву!", "caught:" + pid), ("💨 Уже разобрали", "gone:" + pid)] if photo else [("👀 Я видел это!", "tip:" + pid)]
         result = await self.say(cid, max_text(body), buttons, image, channel=True)
         return result["message"]["body"]["mid"]
 
     async def forward(self, row):
+        async with locks[hash(row["post"]) % len(locks)]:
+            await self._forward(row)
+
+    async def _forward(self, row):
         if row["removed"]:
             if row["mid"]:
                 await self.request("DELETE", "/messages", message_id=row["mid"])
             async with self.db.transaction():
                 await self.db.conn.execute("DELETE FROM max_outbox WHERE post=?", (row["post"],))
             return
+        post = await self.db.lookup(row["post"])
+        if not post:
+            return
         mid = await self.send_post(row["post"], row["body"], row["photo"])
         async with self.db.transaction():
             await self.db.conn.execute("UPDATE max_outbox SET mid=?,photo=NULL,retry_at=0 WHERE post=?",
                                        (mid, row["post"]))
+            await self.db.conn.execute("UPDATE posts SET max_message_id=? WHERE id=?", (mid, row["post"]))
+        if post["kind"] == "deal" and post["max_dirty"]:
+            await refresh(self.bot, self.db, row["post"])
 
     async def outbox(self):
         logging.info("MAX API: %s", self.config.max_api_base_url)
@@ -104,6 +159,8 @@ class MaxBot(MaxAPI):
             return
         action = cb.get("payload") or ""
         recipient = msg.get("recipient") or {}
+        if action.startswith(("caught:", "gone:")) and recipient.get("chat_type") == "channel":
+            return await self.reaction(cb, uid, (msg.get("body") or {}).get("mid"))
         if cb:
             with suppress(Exception):
                 await self.request("POST", "/answers", {"notification": "Принято"},

@@ -67,6 +67,9 @@ def search(pid, bot_name, reports=0):
 
 
 def reactions(pid, caught=0, gone=0, reports=0):
+    from database import GONE_LIMIT
+    if gone >= GONE_LIMIT:
+        return with_bot_link(inline(pid))
     markup = inline(pid, (f"🔥 Поймал халяву! ({caught})", "caught"),
                    (f"💨 Уже разобрали ({gone})", "gone"), report_button(reports))
     return with_bot_link(markup)

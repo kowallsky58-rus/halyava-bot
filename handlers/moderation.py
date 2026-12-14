@@ -274,7 +274,12 @@ async def maintain(bot, db, config, bot_name):
                     continue
                 await request_review(bot, db, config, pid)
                 post = await db.lookup(pid)
-                if post["buttons_ready"]:
+                if post and post["kind"] == "deal":
+                    from reactions import refresh
+                    await refresh(bot, db, pid)
+                    await asyncio.sleep(0.55)
+                    continue
+                if not post or post["buttons_ready"]:
                     continue
                 caught, gone, reports = await db.counts(pid)
                 markup = (kb.reactions(pid, caught, gone, reports) if post["kind"] == "deal"
