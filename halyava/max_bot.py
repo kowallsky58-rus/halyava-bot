@@ -1,0 +1,278 @@
+import asyncio
+import logging
+import re
+import secrets
+from contextlib import suppress
+from time import monotonic
+from types import SimpleNamespace
+
+from aiogram.exceptions import TelegramAPIError
+from PIL import Image
+
+import keyboards as kb
+import media
+from delivery import broadcast, max_text, notify, DeliveryError
+from handlers.moderation import DENIED, author_locks, deliver_review
+from max_api import MaxAPI, MaxError
+from pricing import AMOUNT, Discount, kopecks
+from texts import caption, profile, promotion, public_name
+
+MENU = [(kb.ADD, "deal"), (kb.ASK, "search"), (kb.ME, "profile"),
+        ("ℹ️ Как это работает", "help")]
+HELP = ("Пришли товар и ценник на одном или двух фото. ИИ проверит снимки. "
+        "Принимаем скидки от 30% или с экономией от 3000 ₽. "
+        "За находку — 50 XP, от 80% — 80 XP. "
+        "Ищешь товар? Выбери «Позвать халяву» и укажи бюджет. "
+        "Посты выходят в Telegram и MAX. /cancel — отменить.")
+
+
+class MaxBot(MaxAPI):
+    def __init__(self, bot, db, config, bot_name):
+        super().__init__(config, db)
+        self.bot = bot
+        self.bot_name = bot_name
+        self.states = {}
+
+    async def send_post(self, pid, body, photo):
+        cid = await self.resolve()
+        image = None
+        if photo:
+            raw = photo.data if hasattr(photo, "data") else (await self.bot.download(photo)).getvalue()
+            image = await self.upload(raw)
+        buttons = [] if photo else [("👀 Я видел это!", "tip:" + pid)]
+        result = await self.say(cid, max_text(body), buttons, image, channel=True)
+        return result["message"]["body"]["mid"]
+
+    async def forward(self, row):
+        if row["removed"]:
+            if row["mid"]:
+                await self.request("DELETE", "/messages", message_id=row["mid"])
+            async with self.db.transaction():
+                await self.db.conn.execute("DELETE FROM max_outbox WHERE post=?", (row["post"],))
+            return
+        mid = await self.send_post(row["post"], row["body"], row["photo"])
+        async with self.db.transaction():
+            await self.db.conn.execute("UPDATE max_outbox SET mid=?,photo=NULL,retry_at=0 WHERE post=?",
+                                       (mid, row["post"]))
+
+    async def outbox(self):
+        try:
+            logging.info("Канал MAX: %s", await self.resolve())
+        except Exception:
+            logging.warning("Не удалось определить канал MAX. Проверьте MAX_CHANNEL_ID "
+                            "или добавьте бота в канал во время работы polling.")
+        while True:
+            self.db.outbox_ready.clear()
+            try:
+                async with self.db.lock:
+                    row = await self.db._one("""
+                        SELECT o.*, p.body, p.kind, q.post IS NOT NULL AS removed
+                        FROM max_outbox o JOIN posts p ON p.id=o.post
+                        LEFT JOIN penalties q ON q.post=o.post
+                        WHERE (o.mid IS NULL OR q.post IS NOT NULL) AND o.retry_at<=unixepoch()
+                        ORDER BY o.rowid LIMIT 1""")
+                if row:
+                    try:
+                        await self.forward(row)
+                    except Exception as exc:
+                        reason = str(exc) if isinstance(exc, MaxError) else type(exc).__name__
+                        logging.warning("MAX: повтор доставки %s (%s)", row["post"], reason)
+                        delay = min(900, 10 * 2 ** min(7, row["attempts"]))
+                        async with self.db.transaction():
+                            await self.db.conn.execute("""UPDATE max_outbox SET attempts=attempts+1,
+                                retry_at=unixepoch()+? WHERE post=?""", (delay, row["post"]))
+                    continue
+            except Exception:
+                logging.exception("Ошибка очереди MAX")
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(self.db.outbox_ready.wait(), timeout=10)
+
+    async def handle(self, event):
+        kind = event["update_type"]
+        if kind in ("bot_added", "bot_removed"):
+            return await self.remember(event["chat_id"], kind == "bot_removed")
+        if kind not in ("bot_started", "message_created", "message_callback"):
+            return
+        msg = event.get("message") or {}
+        cb = event.get("callback") or {}
+        user = cb.get("user") or msg.get("sender") or event.get("user")
+        if not user or user.get("is_bot"):
+            return
+        uid = int(user["user_id"])
+        if not 0 < uid < 2**63:
+            return
+        action = cb.get("payload") or ""
+        recipient = msg.get("recipient") or {}
+        if cb:
+            with suppress(Exception):
+                await self.request("POST", "/answers", {"notification": "Принято"},
+                                   callback_id=cb["callback_id"])
+        if msg and recipient.get("chat_type") != "dialog":
+            if recipient.get("chat_type") != "channel" or not action.startswith("tip:"):
+                return
+        body = msg.get("body") or {}
+        text = (body.get("text") or "").strip() if not cb else ""
+        name = public_name(user.get("first_name") or user.get("name"))[:60]
+        person = SimpleNamespace(id=-uid, first_name=name, username=user.get("username"))
+        async with author_locks[-uid % len(author_locks)]:
+            if await self.db.banned(-uid):
+                return await self.say(uid, DENIED)
+            xp = await self.db.register(-uid, name + " · MAX")
+            if kind == "bot_started" or text in ("/start", "/cancel"):
+                action = "home"
+            try:
+                await self.step(person, xp, action, text, body.get("attachments") or [])
+            except Exception as exc:
+                logging.warning("MAX: %s", type(exc).__name__)
+                await self.say(uid, "Не удалось завершить действие. Проверь канал перед повтором. /start")
+
+    async def step(self, user, xp, action, text, attachments):
+        uid = -user.id
+        now = monotonic()
+        for key in list(self.states):
+            if self.states[key]["expires"] < now:
+                self.states.pop(key)
+        if action in ("home", "profile", "help", "deal", "search") or action.startswith("tip:"):
+            self.states.pop(uid, None)
+            if action == "profile":
+                return await self.say(uid, profile(*await self.db.stats(-uid)), MENU)
+            if action in ("home", "help"):
+                return await self.say(uid, HELP if action == "help" else "🔥 Халява, приди! | Пенза", MENU)
+            if len(self.states) >= 500:
+                return await self.say(uid, "Бот занят. Попробуй позже.", MENU)
+            self.states[uid] = {"pid": secrets.token_hex(10), "expires": now + 1800}
+        d = self.states.get(uid)
+        if not d:
+            return await self.say(uid, "Выбери действие 👇", MENU)
+        d["expires"] = now + 1800
+        pid = d["pid"]
+
+        async def ask(step, prompt, buttons=(), image=None):
+            options = [(label, pid + ":" + code) for label, code in buttons] + [(kb.STOP, pid + ":cancel")]
+            await self.say(uid, prompt, options, image)
+            d["step"] = step
+
+        async def categories():
+            await ask("category", "Выбери категорию 👇",
+                      [(label, key) for key, (label, _) in kb.CATEGORIES.items()])
+
+        async def preview():
+            body = caption(d, user, xp)
+            image = await self.upload(d["photo"].data) if "photo" in d else None
+            d["body"] = body
+            await ask("preview", max_text(body), [("✅ Опубликовать", "publish")], image)
+
+        if action == "deal":
+            return await categories()
+        if action == "search":
+            return await ask("query", "Что ищешь и какой бюджет? До 600 символов.")
+        if action.startswith("tip:"):
+            post = await self.db.lookup(action[4:])
+            if not post or post["author"] == -uid or post["kind"] != "search":
+                return await self.say(uid, "Наводка не нужна.", MENU)
+            d["target"] = post["id"]
+            return await ask("tip", "Где видел и сколько стоит? Передам текст и имя автору.")
+        if action and not action.startswith(pid + ":"):
+            return await self.say(uid, "Кнопка устарела. Для нового черновика — /start")
+        choice = action.partition(":")[2]
+        step = d.get("step")
+        if choice == "cancel":
+            self.states.pop(uid)
+            return await self.say(uid, "Отменено", MENU)
+        if step == "category" and choice in kb.CATEGORIES:
+            d["category"] = kb.CATEGORIES[choice][1]
+            if "query" in d:
+                return await preview()
+            return await ask("district", "В каком районе?",
+                             [(area, str(i)) for i, area in enumerate(kb.DISTRICTS)])
+        if step == "district" and choice in map(str, range(len(kb.DISTRICTS))):
+            d["district"] = kb.DISTRICTS[int(choice)]
+            d["urls"] = []
+            return await ask("photos", "Пришли товар и ценник на 1–2 фото. Снимки проверит ИИ. "
+                             "Не снимай личные данные.")
+        if step == "photos":
+            if choice == "next" and d["urls"]:
+                try:
+                    files = [await self.download(url) for url in d["urls"]]
+                    photo = await asyncio.to_thread(media.join_photos, files)
+                    if photo.data and len(photo.data) > 5_000_000:
+                        raise ValueError()
+                except (OSError, ValueError, Image.DecompressionBombError):
+                    d["urls"].clear()
+                    return await ask("photos", "Не удалось прочитать фото. Пришли снимки поменьше.")
+                used = sum(len(item["photo"].data) for item in self.states.values() if "photo" in item)
+                if used + len(photo.data) > 100_000_000:
+                    return await ask("photos", "Слишком много загрузок. Попробуй позже.", [(kb.NEXT, "next")])
+                d["photo"] = photo
+                return await ask("description", "Название и размер товара без цены (до 350 символов)")
+            urls = [a["payload"]["url"] for a in attachments if a["type"] == "image"]
+            if urls and len(d["urls"]) + len(urls) <= 2:
+                d["urls"].extend(urls)
+            return await ask("photos", f"Фото: {len(d['urls'])} из 2. Добавь снимок или продолжи.",
+                             [(kb.NEXT, "next")] if d["urls"] else [])
+        if step == "preview" and choice == "publish":
+            return await self.publish(user, d)
+        if choice or step in ("category", "district", "preview"):
+            return await self.say(uid, "Используй кнопки последнего шага или /cancel")
+        if step == "tip" and 1 <= len(text) <= 900:
+            post = await self.db.lookup(d["target"])
+            result = "Запрос удалён."
+            if post:
+                try:
+                    await notify(self.bot, self.db, post["author"],
+                                 f"👀 Наводка от {user.first_name} (MAX)\n{text}\n\n{post['body']}")
+                    result = "Передал! Спасибо 💛"
+                except (TelegramAPIError, DeliveryError):
+                    result = "Не удалось связаться с автором."
+            self.states.pop(uid)
+            return await self.say(uid, result, MENU)
+        if step == "query" and 1 <= len(text) <= 600:
+            d["query"] = text
+            return await categories()
+        if step == "description" and 1 <= len(text) <= 350:
+            d["description"] = text
+            return await ask("old", "Старая цена в рублях?")
+        if step in ("old", "new"):
+            value = text.removesuffix("₽").strip()
+            if not re.fullmatch(AMOUNT, value):
+                return await ask(step, "Укажи цену числом, например 199,90")
+            price = kopecks(value)
+            if step == "old":
+                if price <= 0:
+                    return await ask(step, "Старая цена должна быть положительной.")
+                d["old"] = price
+                return await ask("new", "Новая цена в рублях?")
+            if price >= d["old"]:
+                return await ask(step, "Новая цена должна быть меньше старой.")
+            d["discount"] = Discount(price, d["old"])
+            if not d["discount"].accepted:
+                return await ask(step, "Нужна скидка от 30% или выгода от 3000 ₽. Проверь цену.")
+            return await ask("shop", "Укажи магазин и адрес (до 110 символов).")
+        if step == "shop" and 1 <= len(text) <= 110:
+            d["shop"] = text
+            return await preview()
+        await self.say(uid, "Пришли текст в пределах указанной длины или /cancel")
+
+    async def publish(self, user, d):
+        uid, pid, body = -user.id, d["pid"], d["body"]
+        photo = d.get("photo")
+        if photo:
+            verdict = await media.screen_bytes(photo.data, self.config)
+            if verdict == "BLOCK":
+                await self.db.block_photo(pid, -uid, user.username, user.first_name, d["description"])
+                self.states.pop(uid, None)
+                await deliver_review(self.bot, self.db, self.config, pid)
+                return await self.say(uid, DENIED)
+            if verdict != "ALLOW":
+                return await self.say(uid, "Проверка фото недоступна. Пост не отправлен. Попробуй позже.",
+                                      [("Повторить", pid + ":publish"), (kb.STOP, pid + ":cancel")])
+        sent, mid = await broadcast(self.bot, self.db, self.config.channel, pid, body,
+                                    photo, self.bot_name)
+        self.states.pop(uid, None)
+        before, after = await self.db.publish(pid, -uid, "deal" if photo else "search", body,
+            sent.chat.id, sent.message_id, discount=d.get("discount"),
+            photo=sent.photo[-1].file_id if photo else None, mid=mid)
+        reward = f" +{after-before} XP" + promotion(before, after) if photo else ""
+        status = "Опубликовано в обоих каналах!" if mid else "Уже в Telegram. MAX в очереди."
+        await self.say(uid, status + reward, MENU)
+
