@@ -1,9 +1,41 @@
 import asyncio
+import hashlib
 import logging
+import ssl
 
 import aiohttp
 
-API = "https://platform-api2.max.ru"
+from config import ROOT
+
+CA_FILES = {
+    "russian_trusted_root_ca.cer": "d26d2d0231b7c39f92cc738512ba54103519e4405d68b5bd703e9788ca8ecf31",
+    "russian_trusted_sub_ca.cer": "bbbde2103e790b999ec62bd03cf625a5a2e7c316e10afe6a490eedead8b3fd9b",
+}
+
+
+def max_ssl_context(verify=True, directory=ROOT / "certs"):
+    """Build a private trust store for the MAX connector only."""
+    if not verify:
+        logging.warning("MAX_SSL_VERIFY=false — проверка TLS отключена только для MAX. "
+                        "Возможен перехват токена и сообщений.")
+        return False
+    context = ssl.create_default_context()
+    context.verify_flags |= ssl.VERIFY_X509_PARTIAL_CHAIN
+    try:
+        for name, fingerprint in CA_FILES.items():
+            raw = (directory / name).read_bytes()
+            if raw.startswith(b"-----BEGIN"):
+                raw = ssl.PEM_cert_to_DER_cert(raw.decode("ascii"))
+            if hashlib.sha256(raw).hexdigest() != fingerprint:
+                raise ValueError("не совпадает SHA-256")
+            context.load_verify_locations(cadata=raw)
+    except (OSError, ValueError) as exc:
+        logging.error("MAX: не удалось загрузить %s (%s). Проверка TLS отключена только "
+                      "для MAX. Возможен перехват токена. Восстановите certs/ и перезапустите бот.",
+                      name, exc)
+        return False
+    logging.info("MAX: проверка TLS включена, загружены Russian Trusted Root CA и Sub CA")
+    return context
 
 
 class MaxError(Exception):
@@ -18,7 +50,7 @@ class MaxAPI:
         self.legacy = True
 
     async def request(self, method, path, body=None, **params):
-        async with self.session.request(method, API + path, params=params, json=body,
+        async with self.session.request(method, self.config.max_api_base_url + path, params=params, json=body,
                 headers={"Authorization": self.config.max_bot_token},
                 allow_redirects=False) as response:
             if path == "/chats" and response.status in (301, 302, 404, 405, 410):
@@ -116,7 +148,10 @@ class MaxAPI:
                     raise
 
     async def run(self):
-        async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=45)) as self.session:
+        tls = max_ssl_context(self.config.max_ssl_verify)
+        connector = aiohttp.TCPConnector(ssl=tls)
+        async with aiohttp.ClientSession(connector=connector,
+                                         timeout=aiohttp.ClientTimeout(total=45)) as self.session:
             tasks = [asyncio.create_task(fn()) for fn in (self.poll, self.outbox)]
             try:
                 await asyncio.gather(*tasks)
@@ -141,6 +176,10 @@ class MaxAPI:
                     async with self.db.transaction():
                         await self.db.conn.execute("INSERT OR REPLACE INTO max_cursor VALUES(1,?)",
                                                    (result["marker"],))
+            except aiohttp.ClientConnectorCertificateError as exc:
+                logging.error("MAX TLS: %s — %s. Проверьте часы контейнера и цепочку CA.",
+                              exc.host, exc.certificate_error)
+                await asyncio.sleep(5)
             except Exception as exc:
                 logging.warning("MAX polling: %s", type(exc).__name__)
                 await asyncio.sleep(5)

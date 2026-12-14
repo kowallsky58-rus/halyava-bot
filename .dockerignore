@@ -1,0 +1,11 @@
+*
+!Dockerfile
+!requirements.txt
+!*.py
+!handlers/
+!handlers/*.py
+!certs/
+!certs/*.cer
+**/__pycache__/
+**/*.sqlite3*
+**/.env

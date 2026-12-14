@@ -1,5 +1,6 @@
 import asyncio
 import logging
+import os
 from handlers import moderation
 
 from aiogram import Bot, Dispatcher, F
@@ -30,7 +31,7 @@ async def main():
                        request_deal.entry, post_deal.router, request_deal.router,
                        publishing.router, channel_callbacks.router)
     request_deal.router.message.register(fallback, F.chat.type == "private")
-    async with Bot(config.token) as bot, Database(ROOT / "city.sqlite3") as db:
+    async with Bot(config.token) as bot, Database(os.getenv("BOT_DB_PATH") or ROOT / "city.sqlite3") as db:
         me = await bot.get_me()
         await bot.delete_webhook(drop_pending_updates=False)
         workers = [asyncio.create_task(moderation.maintain(bot, db, config, me.username))]

@@ -56,6 +56,7 @@ class MaxBot(MaxAPI):
                                        (mid, row["post"]))
 
     async def outbox(self):
+        logging.info("MAX API: %s", self.config.max_api_base_url)
         try:
             logging.info("Канал MAX: %s", await self.resolve())
         except Exception:
