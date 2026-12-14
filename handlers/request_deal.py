@@ -1,3 +1,4 @@
+from delivery import DeliveryError, notify
 from aiogram import F, Router
 from aiogram.exceptions import TelegramAPIError
 from aiogram.filters import CommandObject, CommandStart
@@ -58,11 +59,11 @@ async def tip(message: Message, state: FSMContext, db):
         await state.clear()
         return await message.answer("Запрос уже удалён", reply_markup=kb.menu)
     try:
-        await message.bot.send_message(
+        await notify(message.bot, db,
             data["author"], f"👀 Наводка от {display(message.from_user)}\n\n{text}"
                             f"\n\nТвой запрос:\n{data['body']}")
         answer = "Передал! Спасибо за помощь 💛"
-    except TelegramAPIError:
+    except (TelegramAPIError, DeliveryError):
         answer = "Не получилось достучаться до автора 😔 Попробуй позже."
     await state.clear()
     await message.answer(answer, reply_markup=kb.menu)

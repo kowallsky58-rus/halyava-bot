@@ -37,6 +37,12 @@ CREATE TABLE IF NOT EXISTS posts(
     buttons_ready INTEGER NOT NULL DEFAULT 1,
     created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(channel,message)
 );
+CREATE TABLE IF NOT EXISTS max_outbox(
+    post TEXT PRIMARY KEY REFERENCES posts(id), photo TEXT, mid TEXT,
+    retry_at INTEGER DEFAULT 0, attempts INTEGER DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS max_channels(id INTEGER PRIMARY KEY);
+CREATE TABLE IF NOT EXISTS max_cursor(singleton INTEGER PRIMARY KEY, marker INTEGER);
 CREATE TABLE IF NOT EXISTS quarantine(
     id TEXT PRIMARY KEY, author INTEGER NOT NULL REFERENCES users(id),
     username TEXT, photo TEXT NOT NULL, body TEXT NOT NULL, reward INTEGER NOT NULL,
@@ -75,6 +81,8 @@ CREATE TABLE IF NOT EXISTS penalties(
 class Database:
     def __init__(self, path):
         self.path = path
+        self.max_client = None
+        self.outbox_ready = asyncio.Event()
         self.lock = asyncio.Lock()
 
     async def __aenter__(self):
@@ -113,6 +121,9 @@ class Database:
                 if "buttons_ready" not in {c["name"] for c in cols}:
                     await self.conn.execute(
                         "ALTER TABLE posts ADD COLUMN buttons_ready INTEGER NOT NULL DEFAULT 0")
+                await self.conn.execute("""CREATE VIEW IF NOT EXISTS platform_users AS
+                    SELECT CASE WHEN id<0 THEN 'max' ELSE 'tg' END AS platform,
+                    abs(id) AS external_id, users.* FROM users""")
                 if await self._one("PRAGMA foreign_key_check"):
                     raise sqlite3.IntegrityError("Нарушены связи в базе")
             await self.conn.execute("PRAGMA foreign_keys=ON")
@@ -166,15 +177,19 @@ class Database:
         await self.conn.execute("UPDATE users SET xp=xp+? WHERE id=?", (amount, uid))
         return before, before + amount
 
-    async def publish(self, pid, uid, kind, body, channel, message, *, discount=None):
+    async def publish(self, pid, uid, kind, body, channel, message, *, discount=None, photo=None, mid=None):
         reward = discount.reward if discount is not None else 50
         async with self.transaction():
-            return await self._record_post(pid, uid, kind, body, channel, message, reward)
+            return await self._record_post(pid, uid, kind, body, channel, message, reward, photo, mid)
 
-    async def _record_post(self, pid, uid, kind, body, channel, message, reward):
+    async def _record_post(self, pid, uid, kind, body, channel, message, reward, photo, mid):
         await self.conn.execute(
             "INSERT INTO posts(id,author,kind,body,channel,message,buttons_ready) VALUES(?,?,?,?,?,?,1)",
             (pid, uid, kind, body, channel, message))
+        if self.max_client is not None:
+            await self.conn.execute("INSERT INTO max_outbox(post,photo,mid) VALUES(?,?,?)",
+                                    (pid, None if mid else photo, mid))
+            self.outbox_ready.set()
         return await self._award(uid, reward if kind == "deal" else 0)
 
     async def queue_review(self, pid, uid, username, photo, body, discount):
@@ -214,10 +229,10 @@ class Database:
         async with self.lock:
             return await self._one("SELECT * FROM shield_notices WHERE id=? AND admin_message IS NULL", pid)
 
-    async def record_approval(self, draft, sent, body):
+    async def record_approval(self, draft, sent, body, mid=None):
         async with self.transaction():
             await self._record_post(draft["id"], draft["author"], "deal", body,
-                                    sent.chat.id, sent.message_id, draft["reward"])
+                                    sent.chat.id, sent.message_id, draft["reward"], draft["photo"], mid)
             await self.conn.execute("DELETE FROM quarantine WHERE id=?", (draft["id"],))
             await self.conn.execute("INSERT INTO approval_notices VALUES(?)", (draft["id"],))
 

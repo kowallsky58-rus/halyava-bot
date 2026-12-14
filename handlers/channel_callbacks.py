@@ -1,3 +1,4 @@
+from delivery import DeliveryError, notify
 import logging
 from contextlib import suppress
 
@@ -62,10 +63,10 @@ async def vote(callback: CallbackQuery, db, config=None, bot_name=None):
         except TelegramBadRequest as error:
             if "message is not modified" not in str(error):
                 logging.warning("Не удалось обновить пост %s", pid)
-        except TelegramAPIError:
+        except (TelegramAPIError, DeliveryError):
             logging.warning("Нет связи с Telegram для поста %s", pid)
     if award:
-        with suppress(TelegramAPIError):
-            await callback.bot.send_message(
+        with suppress(TelegramAPIError, DeliveryError):
+            await notify(callback.bot, db,
                 post["author"], "🔥 По твоей наводке поймали халяву! +100 XP"
                 + promotion(*award) + "\n\n" + post["body"])

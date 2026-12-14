@@ -1,4 +1,5 @@
 import secrets
+from delivery import broadcast
 from contextlib import suppress
 
 from aiogram import F, Router
@@ -101,18 +102,15 @@ async def publish_preview(callback, state, db, config, bot_name):
             result = "⏳ Автопроверка недоступна. Твой пост сохранён и передан модератору."
         else:
             try:
-                if kind == "deal":
-                    sent = await callback.bot.send_photo(config.channel, data["photo"],
-                                                         caption=body, reply_markup=kb.reactions(pid))
-                else:
-                    sent = await callback.bot.send_message(
-                        config.channel, body, reply_markup=kb.search(pid, bot_name))
+                sent, mid = await broadcast(callback.bot, db, config.channel, pid, body,
+                                            data.get("photo"), bot_name)
             except TelegramAPIError:
                 return await message.answer("Не могу подтвердить публикацию 😕 Проверь канал. "
                                             "Если поста нет, попробуй ещё раз.")
             await state.clear()
             before, after = await db.publish(pid, user.id, kind, body, sent.chat.id,
-                                             sent.message_id, discount=data.get("discount"))
+                                             sent.message_id, discount=data.get("discount"),
+                                             photo=data.get("photo"), mid=mid)
             result = (f"🔥 Уже в канале! +{after - before} XP" + promotion(before, after)
                       if kind == "deal" else "Запрос в канале! Наводки прилетят сюда 👀")
     else:

@@ -1,6 +1,5 @@
 import asyncio
 import logging
-from contextlib import suppress
 from handlers import moderation
 
 from aiogram import Bot, Dispatcher, F
@@ -34,14 +33,31 @@ async def main():
     async with Bot(config.token) as bot, Database(ROOT / "city.sqlite3") as db:
         me = await bot.get_me()
         await bot.delete_webhook(drop_pending_updates=False)
-        worker = asyncio.create_task(moderation.maintain(bot, db, config, me.username))
+        workers = [asyncio.create_task(moderation.maintain(bot, db, config, me.username))]
+        if config.max_bot_token:
+            from max_bot import MaxBot
+            db.max_client = MaxBot(bot, db, config, me.username)
+            workers.append(asyncio.create_task(db.max_client.run()))
+
+        async def telegram():
+            try:
+                await dp.start_polling(bot, db=db, config=config, bot_name=me.username,
+                                       close_bot_session=False)
+            finally:
+                for worker in workers:
+                    worker.cancel()
+
+        tg = asyncio.create_task(telegram())
         try:
-            await dp.start_polling(bot, db=db, config=config, bot_name=me.username,
-                                   close_bot_session=False)
+            await asyncio.gather(tg, *workers)
+        except asyncio.CancelledError:
+            if not tg.done() or tg.cancelled():
+                raise
+            tg.result()
         finally:
-            worker.cancel()
-            with suppress(asyncio.CancelledError):
-                await worker
+            for task in [tg, *workers]:
+                task.cancel()
+            await asyncio.gather(tg, *workers, return_exceptions=True)
 
 
 if __name__ == "__main__":

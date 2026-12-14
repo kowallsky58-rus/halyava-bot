@@ -1,3 +1,4 @@
+from delivery import DeliveryError, identity, notify, broadcast
 import asyncio
 import logging
 from contextlib import suppress
@@ -32,10 +33,10 @@ async def notify_unban(bot, db, uid):
         return
     try:
         if not await db.banned(uid):
-            await bot.send_message(uid, UNBAN_TEXT)
+            await notify(bot, db, uid, UNBAN_TEXT)
     except TelegramForbiddenError:
         logging.info("Пользователь %s запретил личные сообщения", uid)
-    except TelegramAPIError:
+    except (TelegramAPIError, DeliveryError):
         logging.warning("Не удалось уведомить о разбане %s", uid)
         return
     await db.finish_unban_notice(uid)
@@ -58,15 +59,15 @@ async def unban(message: Message, command, db, config):
     if not message.from_user or message.from_user.id != config.admin_id:
         return await message.answer("Команда доступна только администратору.")
     arg = (command.args or "").strip()
-    if not valid_user_id(arg):
-        return await message.answer("Использование: /unban <user_id>")
-    uid = int(arg)
+    if not valid_user_id(arg.removeprefix("max:")):
+        return await message.answer("Использование: /unban <user_id> или /unban max:<user_id>")
+    uid = -int(arg[4:]) if arg.startswith("max:") else int(arg)
     changed = await restore_access(message.bot, db, uid)
     if changed is None:
         return await message.answer("Пользователь не найден.")
     if not changed:
-        return await message.answer(f"Пользователь {uid} уже разблокирован.")
-    await message.answer(f"✅ Пользователь {uid} успешно разблокирован")
+        return await message.answer(f"Пользователь {identity(uid)} уже разблокирован.")
+    await message.answer(f"✅ Пользователь {identity(uid)} успешно разблокирован")
 
 
 @router.callback_query(F.data.startswith("unban:"))
@@ -76,15 +77,15 @@ async def unban_button(callback: CallbackQuery, db, config):
             or message.chat.id != config.admin_id):
         return await callback.answer("Только для администратора", show_alert=True)
     arg = callback.data.partition(":")[2]
-    if not valid_user_id(arg):
+    if not valid_user_id(arg.removeprefix("max:")):
         return await callback.answer("Некорректный ID", show_alert=True)
-    uid = int(arg)
+    uid = -int(arg[4:]) if arg.startswith("max:") else int(arg)
     changed = await restore_access(callback.bot, db, uid, message.message_id)
     if not changed and await db.banned(uid):
         return await callback.answer("Кнопка устарела", show_alert=True)
-    status = f"✅ Пользователь {uid} разблокирован"
+    status = f"✅ Пользователь {identity(uid)} разблокирован"
     with suppress(TelegramAPIError):
-        await message.edit_reply_markup(reply_markup=kb.inline(uid, (status, "unban_done")))
+        await message.edit_reply_markup(reply_markup=kb.inline(identity(uid), (status, "unban_done")))
     with suppress(TelegramAPIError):
         await callback.answer(status)
 
@@ -118,7 +119,7 @@ async def deliver(bot, db, admin_id, case):
                 await db.mark(pid, "deleted")
             else:
                 logging.warning("Не удалось удалить пост %s: %s", pid, exc)
-        except TelegramAPIError:
+        except (TelegramAPIError, DeliveryError):
             logging.warning("Сбой удаления %s", pid)
         else:
             await db.mark(pid, "deleted")
@@ -131,11 +132,11 @@ async def deliver(bot, db, admin_id, case):
         if not (await db.case(pid))["deleted"] and not banned:
             notice = notice.replace("удален", "отмечен")
         try:
-            await bot.send_message(author, notice)
+            await notify(bot, db, author, notice)
         except TelegramForbiddenError:
             logging.info("Автор %s недоступен", author)
             await db.mark(pid, "notified")
-        except TelegramAPIError:
+        except (TelegramAPIError, DeliveryError):
             logging.warning("Ошибка уведомления автора %s", author)
         else:
             await db.mark(pid, "notified")
@@ -146,14 +147,14 @@ async def deliver(bot, db, admin_id, case):
         status = "Пост удалён" if (await db.case(pid))["deleted"] else "Не удалось удалить пост"
         details = (f"{title} ({n}/3) · −100 XP\n{status} · 3 жалобы\n"
                    "При снятии страйка каждый заявитель потеряет 50 XP.\n"
-                   f"Автор: {case['name']} · ID {author}\nПост {case['channel']}/{case['message']}")
+                   f"Автор: {case['name']} · ID {identity(author)}\nПост {case['channel']}/{case['message']}")
         try:
             if case["photo"]:
                 await bot.send_photo(admin_id, case["photo"], caption=case["body"])
                 await bot.send_message(admin_id, details, reply_markup=markup)
             else:
                 await bot.send_message(admin_id, details + "\n\n" + case["body"], reply_markup=markup)
-        except TelegramAPIError:
+        except (TelegramAPIError, DeliveryError):
             logging.warning("Не удалось отправить админу пост %s", pid)
         else:
             await db.mark(pid, "reviewed_msg")
@@ -172,7 +173,7 @@ async def request_review(bot, db, config, pid):
     try:
         await bot.send_message(config.admin_id,
             f"⚠️ Пост опытного охотника набрал 3 жалобы, проверь вручную\n{link}")
-    except TelegramAPIError:
+    except (TelegramAPIError, DeliveryError):
         logging.warning("Не удалось отправить пост %s на ручную проверку", pid)
     else:
         await db.mark(pid, "review_sent")
@@ -189,8 +190,8 @@ async def deliver_review(bot, db, config, pid):
                 name = " ".join((shield["first_name"] or "Охотник").split()) or "Охотник"
                 title = " ".join((shield["title"] or "Название не сохранено").split())
                 text = (f"🛡 ИИ-щит заблокировал публикацию\n"
-                        f"Автор: {name} ({username}, ID: {uid})\nТовар: {title}")
-                markup = kb.inline(uid, ("🔓 Разбанить пользователя", "unban")) if shield["active"] else None
+                        f"Автор: {name} ({username}, ID: {identity(uid)})\nТовар: {title}")
+                markup = kb.inline(identity(uid), ("🔓 Разбанить пользователя", "unban")) if shield["active"] else None
                 sent = await bot.send_message(config.admin_id, text, reply_markup=markup,
                                               link_preview_options=LinkPreviewOptions(is_disabled=True))
                 await db.shield_delivered(pid, sent.message_id)
@@ -210,7 +211,7 @@ async def deliver_review(bot, db, config, pid):
                 except TelegramForbiddenError:
                     logging.info("Автор %s недоступен", author["author"])
                 await db.mark(pid, "approval_notified")
-        except TelegramAPIError:
+        except (TelegramAPIError, DeliveryError):
             logging.warning("Не удалось доставить сообщение премодерации %s", pid)
 
 
@@ -232,7 +233,7 @@ async def decide_review(callback: CallbackQuery, db, config):
             if draft:
                 try:
                     status = await apply_decision(callback.bot, db, config, action, draft)
-                except TelegramAPIError:
+                except (TelegramAPIError, DeliveryError):
                     return await callback.answer("Не удалось подтвердить отправку. Проверь канал.", show_alert=True)
             else:
                 status = "Заявка уже закрыта."
@@ -250,9 +251,8 @@ async def apply_decision(bot, db, config, action, draft):
     if await db.banned(draft["author"]):
         return "Автор заблокирован"
     body = public_stored_body(draft["body"], draft["username"])
-    sent = await bot.send_photo(config.channel, draft["photo"], caption=body,
-                                reply_markup=kb.reactions(pid))
-    await db.record_approval(draft, sent, body)
+    sent, mid = await broadcast(bot, db, config.channel, pid, body, draft["photo"])
+    await db.record_approval(draft, sent, body, mid)
     await deliver_review(bot, db, config, pid)
     return "Одобрено и опубликовано."
 
@@ -285,7 +285,7 @@ async def maintain(bot, db, config, bot_name):
                 except TelegramBadRequest as exc:
                     if "message is not modified" not in str(exc).lower():
                         logging.warning("Не удалось обновить кнопки %s: %s", pid, exc)
-                except TelegramAPIError:
+                except (TelegramAPIError, DeliveryError):
                     break
                 await db.mark(pid, "buttons_ready")
             await asyncio.sleep(1)
