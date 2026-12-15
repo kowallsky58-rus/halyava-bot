@@ -6,7 +6,7 @@ from aiogram.fsm.context import FSMContext
 from aiogram.types import Message
 
 import keyboards as kb
-from media import join_photos, suggest
+from media import join_photos
 from publishing import ask_category, show_preview
 from pricing import Discount, OFFER, SINGLE, PRICE_PROMPT, kopecks, parse_prices, rub
 from states import Deal
@@ -21,7 +21,7 @@ router.message.filter(F.chat.type == "private")
 async def start(message: Message, state: FSMContext, config):
     await state.clear()
     await state.set_state(Deal.photos)
-    notice = ("\nСервис распознаёт товар по фото и проверяет снимок при публикации. Не снимай личные данные."
+    notice = ("\nСервис проверяет снимок при публикации новой находки. Не снимай личные данные."
               if config.vision_key else "")
     await message.answer("📸 Пришли 1–2 фото: товар и ценник покрупнее. "
                          "Когда всё загрузится, жми «Дальше»." + notice, reply_markup=kb.cancel)
@@ -40,23 +40,14 @@ async def photos(message: Message, state: FSMContext, config):
         return await message.answer("Пришли фото как картинку 📷" if not ids else
                                     "Беру до двух фото. Жми «Дальше» или отмени и начни заново.")
     photo = ids[0]
-    idea = None
-    if len(ids) == 2 or config.vision_key:
+    if len(ids) == 2:
         try:
             files = [(await message.bot.download(fid)).getvalue() for fid in ids]
-            if len(ids) == 2:
-                photo = await asyncio.to_thread(join_photos, files)
+            photo = await asyncio.to_thread(join_photos, files)
         except (TelegramAPIError, OSError, ValueError):
-            if len(ids) == 2:
-                return await message.answer("Фото не склеились 😅 Нажми «Дальше» ещё раз.")
-        else:
-            if config.vision_key:
-                idea = await suggest(files, config)
-    await state.update_data(photo=photo, idea=idea)
+            return await message.answer("Фото не склеились 😅 Нажми «Дальше» ещё раз.")
+    await state.update_data(photo=photo, idea=None)
     await state.set_state(Deal.description)
-    if idea:
-        return await message.answer(f"🤖 ИИ распознал: {idea}. Всё верно?",
-                                    reply_markup=kb.reply([kb.CONFIRM], [kb.CORRECT]))
     await manual(message)
 
 

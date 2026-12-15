@@ -38,6 +38,10 @@ CREATE TABLE IF NOT EXISTS posts(
     buttons_ready INTEGER NOT NULL DEFAULT 1,
     created_at TEXT DEFAULT CURRENT_TIMESTAMP, UNIQUE(channel,message)
 );
+CREATE TABLE IF NOT EXISTS duplicate_confirmations(
+    post TEXT NOT NULL REFERENCES posts(id), hunter INTEGER NOT NULL REFERENCES users(id),
+    PRIMARY KEY(post,hunter)
+);
 CREATE TABLE IF NOT EXISTS max_outbox(
     post TEXT PRIMARY KEY REFERENCES posts(id), photo TEXT, mid TEXT,
     retry_at INTEGER DEFAULT 0, attempts INTEGER DEFAULT 0
@@ -81,6 +85,8 @@ CREATE TABLE IF NOT EXISTS penalties(
 
 class Database:
     def __init__(self, path):
+        from duplicates import Reservations
+        self.reservations = Reservations()
         self.path = path
         self.max_client = None
         self.outbox_ready = asyncio.Event()
@@ -123,6 +129,9 @@ class Database:
                     await self.conn.execute(
                         "ALTER TABLE posts ADD COLUMN buttons_ready INTEGER NOT NULL DEFAULT 0")
                 names = {c["name"] for c in cols}
+                if "created_at" not in names:
+                    await self.conn.execute("ALTER TABLE posts ADD COLUMN created_at TEXT")
+                await self.conn.execute("CREATE INDEX IF NOT EXISTS recent_deals ON posts(kind,created_at)")
                 if "tg_message_id" not in names:
                     await self.conn.execute("ALTER TABLE posts ADD COLUMN tg_message_id INTEGER")
                     await self.conn.execute("UPDATE posts SET tg_message_id=message")
@@ -207,8 +216,8 @@ class Database:
 
     async def _record_post(self, pid, uid, kind, body, channel, message, reward, photo, mid):
         await self.conn.execute(
-            "INSERT INTO posts(id,author,kind,body,channel,message,buttons_ready,tg_message_id,max_message_id) "
-            "VALUES(?,?,?,?,?,?,1,?,?)", (pid, uid, kind, body, channel, message, message, mid))
+            "INSERT INTO posts(id,author,kind,body,channel,message,buttons_ready,tg_message_id,max_message_id,created_at) "
+            "VALUES(?,?,?,?,?,?,1,?,?,CURRENT_TIMESTAMP)", (pid, uid, kind, body, channel, message, message, mid))
         if self.max_client is not None:
             await self.conn.execute("INSERT INTO max_outbox(post,photo,mid) VALUES(?,?,?)",
                                     (pid, None if mid else photo, mid))
@@ -274,6 +283,38 @@ class Database:
     async def lookup(self, pid):
         async with self.lock:
             return await self._one("SELECT * FROM posts WHERE id=? AND id NOT IN (SELECT post FROM penalties)", pid)
+
+    _active = """SELECT id,author,body,channel,tg_message_id FROM posts
+        WHERE kind='deal' AND created_at BETWEEN datetime('now','-48 hours') AND CURRENT_TIMESTAMP
+        AND NOT EXISTS (SELECT 1 FROM penalties WHERE post=posts.id)
+        AND (SELECT COUNT(*) FROM votes WHERE post=posts.id AND action='gone') < ?"""
+
+    async def active_deals(self):
+        async with self.lock:
+            return await self.conn.execute_fetchall(
+                self._active + " ORDER BY created_at DESC, rowid DESC", (GONE_LIMIT,))
+
+    async def confirm_duplicate(self, pid, uid, draft=None):
+        async with self.transaction():
+            post = await self._one(self._active + " AND id=?", GONE_LIMIT, pid)
+            if not post:
+                return None
+            if draft:
+                await self.conn.execute("DELETE FROM quarantine WHERE id=? AND author=?", (draft, uid))
+            if post["author"] == uid:
+                return "own"
+            bonus = await self.conn.execute(
+                "INSERT OR IGNORE INTO duplicate_confirmations(post,hunter) VALUES(?,?)", (pid, uid))
+            if not bonus.rowcount:
+                return "repeat"
+            await self._award(uid, 3)
+            # A duplicate photo is not a second paid purchase for the original author.
+            vote = await self.conn.execute(
+                "INSERT OR IGNORE INTO votes(post,voter,action) VALUES(?,?,'caught')", (pid, uid))
+            if not vote.rowcount:
+                return "voted"
+            await self.conn.execute("UPDATE posts SET buttons_ready=0,max_dirty=1 WHERE id=?", (pid,))
+            return "added"
 
     async def vote(self, pid, voter, action):
         async with self.transaction():

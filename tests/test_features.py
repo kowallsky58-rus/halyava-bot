@@ -201,18 +201,7 @@ class Features(unittest.IsolatedAsyncioTestCase):
         msg = NS(bot=self.bot, answer=AsyncMock(), photo=None, text=kb.NEXT)
         await post_deal.photos(msg, state, Config("token", -1001, "", 99))
         self.bot.download.assert_not_awaited()
-        self.bot.download.return_value = MagicMock()
-        with patch("handlers.post_deal.suggest", return_value="Чай, 99₽"):
-            for action in (kb.CORRECT, kb.CONFIRM):
-                msg.text = kb.NEXT
-                await post_deal.photos(msg, state, self.config)
-                self.assertIn("🤖 ИИ распознал: Чай, 99₽. Всё верно?", msg.answer.await_args.args)
-                msg.text = action
-                await post_deal.description(msg, state)
-                if action == kb.CORRECT:
-                    self.assertIsNone((await state.get_data())["idea"])
-                    msg.text = "Кофе 150₽"
-                    await post_deal.description(msg, state)
-                self.assertEqual(await state.get_state(), Deal.prices.state)
-                self.assertEqual((await state.get_data())["description"],
-                                 "Чай" if action == kb.CONFIRM else "Кофе")
+        with patch("media.vision_request") as vision:
+            await post_deal.photos(msg, state, self.config)
+            vision.assert_not_awaited()
+            self.assertEqual(await state.get_state(), Deal.description.state)

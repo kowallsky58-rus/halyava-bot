@@ -1,4 +1,5 @@
 import secrets
+import duplicates
 from delivery import broadcast
 from contextlib import suppress
 
@@ -87,32 +88,39 @@ async def publish_preview(callback, state, db, config, bot_name):
         xp = await db.register(user.id, name)
         body = caption(data, user, xp)
         kind = "search" if "query" in data else "deal"
-        verdict = "ALLOW"
-        if kind == "deal" and user.id != config.admin_id and config.vision_key:
-            verdict = await screen_photo(callback.bot, data["photo"], config)
-        if verdict == "BLOCK":
-            await db.block_photo(pid, user.id, user.username, user.first_name, data["description"])
-            await state.clear()
-            await deliver_review(callback.bot, db, config, pid)
-            result = "🚫 Публикация отклонена фильтром безопасности. Аккаунт заблокирован"
-        elif verdict is None:
-            await db.queue_review(pid, user.id, user.username, data["photo"], body, data.get("discount"))
-            await state.clear()
-            await deliver_review(callback.bot, db, config, pid)
-            result = "⏳ Автопроверка недоступна. Твой пост сохранён и передан модератору."
-        else:
-            try:
-                sent, mid = await broadcast(callback.bot, db, config.channel, pid, body,
-                                            data.get("photo"), bot_name)
-            except TelegramAPIError:
-                return await message.answer("Не могу подтвердить публикацию 😕 Проверь канал. "
-                                            "Если поста нет, попробуй ещё раз.")
-            await state.clear()
-            before, after = await db.publish(pid, user.id, kind, body, sent.chat.id,
-                                             sent.message_id, discount=data.get("discount"),
-                                             photo=data.get("photo"), mid=mid)
-            result = (f"🔥 Уже в канале! +{after - before} XP" + promotion(before, after)
-                      if kind == "deal" else "Запрос в канале! Наводки прилетят сюда 👀")
+        async with db.reservations.hold(body if kind == "deal" else ""):
+            duplicate = await duplicates.check(callback.bot, db, config.channel, user.id, body) if kind == "deal" else None
+            if duplicate:
+                await state.clear()
+                with suppress(TelegramAPIError):
+                    await message.edit_reply_markup(reply_markup=None)
+                return await message.answer(duplicate, reply_markup=kb.menu)
+            verdict = "ALLOW"
+            if kind == "deal" and user.id != config.admin_id and config.vision_key:
+                verdict = await screen_photo(callback.bot, data["photo"], config)
+            if verdict == "BLOCK":
+                await db.block_photo(pid, user.id, user.username, user.first_name, data["description"])
+                await state.clear()
+                await deliver_review(callback.bot, db, config, pid)
+                result = "🚫 Публикация отклонена фильтром безопасности. Аккаунт заблокирован"
+            elif verdict is None:
+                await db.queue_review(pid, user.id, user.username, data["photo"], body, data.get("discount"))
+                await state.clear()
+                await deliver_review(callback.bot, db, config, pid)
+                result = "⏳ Автопроверка недоступна. Твой пост сохранён и передан модератору."
+            else:
+                try:
+                    sent, mid = await broadcast(callback.bot, db, config.channel, pid, body,
+                                                data.get("photo"), bot_name)
+                except TelegramAPIError:
+                    return await message.answer("Не могу подтвердить публикацию 😕 Проверь канал. "
+                                                "Если поста нет, попробуй ещё раз.")
+                await state.clear()
+                before, after = await db.publish(pid, user.id, kind, body, sent.chat.id,
+                                                 sent.message_id, discount=data.get("discount"),
+                                                 photo=data.get("photo"), mid=mid)
+                result = (f"🔥 Уже в канале! +{after - before} XP" + promotion(before, after)
+                          if kind == "deal" else "Запрос в канале! Наводки прилетят сюда 👀")
     else:
         await state.clear()
     with suppress(TelegramAPIError):

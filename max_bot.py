@@ -1,4 +1,5 @@
 import asyncio
+import duplicates
 import logging
 import re
 import secrets
@@ -312,6 +313,16 @@ class MaxBot(MaxAPI):
         await self.say(uid, "Пришли текст в пределах указанной длины или /cancel")
 
     async def publish(self, user, d):
+        if not d.get("photo"):
+            return await self._publish(user, d)
+        async with self.db.reservations.hold(d["body"]):
+            duplicate = await duplicates.check(self.bot, self.db, self.config.channel, user.id, d["body"])
+            if duplicate:
+                self.states.pop(-user.id, None)
+                return await self.say(-user.id, duplicate, MENU)
+            return await self._publish(user, d)
+
+    async def _publish(self, user, d):
         uid, pid, body = -user.id, d["pid"], d["body"]
         photo = d.get("photo")
         if photo:

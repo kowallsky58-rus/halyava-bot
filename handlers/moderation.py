@@ -1,5 +1,6 @@
 from delivery import DeliveryError, identity, notify, broadcast
 import asyncio
+import duplicates
 import logging
 from contextlib import suppress
 
@@ -251,8 +252,14 @@ async def apply_decision(bot, db, config, action, draft):
     if await db.banned(draft["author"]):
         return "Автор заблокирован"
     body = public_stored_body(draft["body"], draft["username"])
-    sent, mid = await broadcast(bot, db, config.channel, pid, body, draft["photo"])
-    await db.record_approval(draft, sent, body, mid)
+    async with db.reservations.hold(body):
+        duplicate = await duplicates.check(bot, db, config.channel, draft["author"], body, pid)
+        if duplicate:
+            with suppress(TelegramAPIError, DeliveryError):
+                await notify(bot, db, draft["author"], duplicate)
+            return "Скидка уже в канале. Повторная публикация отменена."
+        sent, mid = await broadcast(bot, db, config.channel, pid, body, draft["photo"])
+        await db.record_approval(draft, sent, body, mid)
     await deliver_review(bot, db, config, pid)
     return "Одобрено и опубликовано."
 

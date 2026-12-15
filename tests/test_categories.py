@@ -63,9 +63,9 @@ class CategoryTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(post["body"], expected)
         self.assertIsNone(await self.state.get_state())
 
-    async def submit_deal(self, pid, config):
+    async def submit_deal(self, pid, config, price=500):
         await self.state.set_data(dict(pid=pid, photo="image", description="Кеды", shop="ТЦ",
-                                       district="Центр", category="#одежда", discount=parse_prices("500 2500")))
+                                       district="Центр", category="#одежда", discount=parse_prices(f"{price} 2500")))
         await self.state.set_state(Deal.preview)
         self.cb.data = "publish:" + pid
         await publish(self.cb, self.state, self.db, config, "bot")
@@ -83,7 +83,7 @@ class CategoryTests(unittest.IsolatedAsyncioTestCase):
         admin = NS(message=admin_msg, from_user=NS(id=99), bot=self.bot, answer=AsyncMock())
         for i in range(2):
             pid = str(i)
-            await self.submit_deal(pid, config)
+            await self.submit_deal(pid, config, price=500 - i * 200)
             draft = await self.db.draft(pid)
             self.assertEqual(self.bot.send_photo.await_args.args[0], 99)
             self.assertIn("@anna", self.bot.send_message.await_args.args[1])
@@ -97,7 +97,7 @@ class CategoryTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual((await self.db.lookup(pid))["body"], draft["body"])
             self.assertEqual(self.bot.send_photo.await_args.kwargs["reply_markup"], kb.reactions(pid))
             self.assertEqual(self.bot.send_message.await_args.args, (1, "🎉 Твой пост одобрен и уже в канале!"))
-        await self.submit_deal("third", config)
+        await self.submit_deal("third", config, price=100)
         self.assertIsNone(await self.db.draft("third"))
         self.assertEqual(self.bot.send_photo.await_count, 5)
         self.assertEqual((await self.db.stats(1))[0]["xp"], 240)
@@ -140,8 +140,8 @@ class CategoryTests(unittest.IsolatedAsyncioTestCase):
         config = NS(channel=-1001, admin_id=99, vision_key="key")
         self.bot.send_photo.side_effect = [NS(chat=NS(id=-1001), message_id=i) for i in [3, 4]]
         self.bot.send_message.return_value = NS(message_id=12)
-        for pid in ("one", "two", "three"):
-            await self.submit_deal(pid, config)
+        for pid, price in (("one", 500), ("two", 300), ("three", 100)):
+            await self.submit_deal(pid, config, price)
         self.assertEqual(screen.await_count, 3)
         screen.assert_awaited_with(self.bot, "image", config)
         self.assertEqual(self.bot.send_photo.await_count, 2)
@@ -186,7 +186,8 @@ class CategoryTests(unittest.IsolatedAsyncioTestCase):
     async def test_bypass(self, screen):
         self.bot.send_photo.side_effect = [NS(chat=NS(id=-1001), message_id=i) for i in [3, 4]]
         for admin, key in [(99, ""), (1, "key")]:
-            await self.submit_deal(str(admin), NS(channel=-1001, admin_id=admin, vision_key=key))
+            await self.submit_deal(str(admin), NS(channel=-1001, admin_id=admin, vision_key=key),
+                                   price=300 if key else 500)
         screen.assert_not_awaited()
         self.assertEqual((await self.db.stats(1))[0]["xp"], 160)
 
