@@ -1,6 +1,10 @@
 from aiogram.fsm.state import State, StatesGroup
 
 
+class Find(StatesGroup):
+    query = State()
+
+
 class Deal(StatesGroup):
     photos = State()
     description = State()

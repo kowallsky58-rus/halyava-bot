@@ -44,9 +44,9 @@ class ReactionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.db.counts("p"), (1, 0, 0))
         await self.max_vote(2, "caught")
         await self.max_vote(2, "caught")
-        self.assertIn("Поймали: 2 чел.", self.bot.edit_message_caption.await_args.kwargs["caption"])
+        self.assertIn("ДВИЖ (2)", self.bot.edit_message_caption.await_args.kwargs["caption"])
         await self.tg(3, "caught")
-        hot = "⚡ ГОРЯЧИЙ ДВИЖ · Поймали: 3 чел. | Скидка 55%"
+        hot = "⚡ ДВИЖ (3) · -55% | Чай &lt;A&gt; &amp; B"
         self.assertEqual(self.mx.request.await_args.args[2]["text"].splitlines()[0], hot)
         self.assertEqual(self.mx.request.await_args.kwargs["message_id"], "mid.1")
         await self.tg(2, "gone")
@@ -62,8 +62,9 @@ class ReactionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(keys), 1)
         self.assertTrue(keys[0][0].url)
         mx = self.mx.request.await_args.args[2]
-        self.assertTrue(mx["text"].startswith("❌ УЖЕ РАЗОБРАЛИ · Полка пуста\n\n[РАЗОБРАНО] Чай <A> & B"))
-        self.assertEqual(mx["attachments"], [{"type":"image","payload":{"token":"jpeg"}}])
+        self.assertTrue(mx["text"].startswith("❌ РАЗОБРАНО | <s>Чай &lt;A&gt; &amp; B</s>"))
+        self.assertEqual(mx["attachments"][0], {"type":"image","payload":{"token":"jpeg"}})
+        self.assertEqual(mx["attachments"][1]["type"], "inline_keyboard")
         await self.tg(9, "caught")
         await self.max_vote(10, "gone")
         await self.tg(5, "report")
@@ -104,6 +105,6 @@ class ReactionTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(await db.counts("x"), (1, 1, 0))
 
     def test_savings_heading(self):
-        text = "Выгода 3000₽ (-10%)\n\nКофе\n27000₽ вместо 30000₽"
-        self.assertIn("Скидка 10%", render(text, 2, 1)[0])
+        text = "Выгода 3000₽ (-10%)\n\nКофе\n27000₽ вместо 30000₽\n\n📍 Центр · ТЦ\nНашёл: 🐣 Новичок Иван\n\n#еда #центр"
+        self.assertIn("-10%", render(text, 2, 1)[0])
 

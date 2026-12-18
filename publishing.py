@@ -13,6 +13,7 @@ from handlers.moderation import DENIED, author_locks, deliver_review
 from media import screen_photo
 from states import Deal, Search
 from texts import caption, display, promotion
+from compact_posts import compact, clean
 
 router = Router()
 
@@ -54,10 +55,10 @@ async def show_preview(message, state, db, step, *, user=None):
     pid = secrets.token_hex(10)
     body = caption(data, user, xp)
     if step == Deal.preview:
-        preview = await message.answer_photo(data["photo"], caption=body, reply_markup=kb.preview(pid))
+        preview = await message.answer_photo(data["photo"], caption=compact(body), parse_mode="HTML", reply_markup=kb.preview(pid))
         await state.update_data(photo=preview.photo[-1].file_id)
     else:
-        await message.answer(body, reply_markup=kb.preview(pid))
+        await message.answer(clean(body), reply_markup=kb.preview(pid))
     await state.update_data(pid=pid)
     await state.set_state(step)
 

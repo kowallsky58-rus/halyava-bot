@@ -21,6 +21,7 @@ class Config:
     max_channel_id: str = ""
     max_api_base_url: str = "https://platform-api2.max.ru"
     max_ssl_verify: bool = True
+    max_bot_name: str = "se14899999_bot"
 
     @classmethod
     def load(cls):
@@ -48,4 +49,5 @@ class Config:
                    os.getenv("OPENAI_BASE_URL", "").strip() or cls.openai_base_url,
                    os.getenv("VISION_MODEL", "").strip() or cls.vision_model,
                    max_token, os.getenv("MAX_CHANNEL_ID", "").strip(),
-                   base, verify not in {"false", "0", "no", "off"})
+                   base, verify not in {"false", "0", "no", "off"},
+                   os.getenv("MAX_BOT_NAME", cls.max_bot_name).strip().lstrip("@") or cls.max_bot_name)

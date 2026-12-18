@@ -19,8 +19,18 @@ from handlers.moderation import locks, DENIED, author_locks, deliver_review
 from max_api import MaxAPI, MaxError
 from pricing import AMOUNT, Discount, kopecks
 from texts import caption, profile, promotion, public_name
+from compact_posts import compact, clean
+from deal_search import PROMPT, NAV_TEXT, NAV_LABEL, EMPTY, MAX_BOT, filters, select, request_text, tg_link, result_label
+from handlers.moderation import deliver, request_review
 
-MENU = [(kb.ADD, "deal"), (kb.ASK, "search"), (kb.ME, "profile"),
+def cb_button(label, value):
+    return {"type": "callback", "text": label, "payload": value}
+
+def url_button(label, url):
+    return {"type": "link", "text": label, "url": url}
+
+
+MENU = [(kb.FIND, "find"), (kb.ADD, "deal"), (kb.ASK, "search"), (kb.ME, "profile"),
         ("ℹ️ Как это работает", "help")]
 HELP = ("Пришли товар и ценник на одном или двух фото. ИИ проверит снимки. "
         "Принимаем скидки от 30% или с экономией от 3000 ₽. "
@@ -38,10 +48,18 @@ class MaxBot(MaxAPI):
         self.edit_lock = asyncio.Lock()
         self.next_edit = 0
 
-    async def edit_deal(self, mid, text, closed):
-        payload = {"text": text}
-        if closed:
-            # Replacing the keyboard also replaces attachments. Retain the image.
+    def search_url(self):
+        return f"https://max.ru/{getattr(self.config, 'max_bot_name', MAX_BOT)}?start=search"
+
+    def deal_rows(self, pid, counts=(0, 0, 0), closed=False):
+        caught, gone, reports = counts
+        rows = [] if closed else [[cb_button(f"🔥 {caught}", "caught:"+pid),
+            cb_button(f"💨 {gone}", "gone:"+pid), cb_button(f"⚠️ {reports}", "report:"+pid)]]
+        return rows + [[url_button("🔍 Поиск / ➕ Закинуть", self.search_url())]]
+
+    async def edit_deal(self, mid, text, closed, *, pid=None, counts=(0,0,0)):
+        payload = {"text": text, "format": "html"}
+        if pid is not None or closed:
             message = await self.request("GET", f"/messages/{mid}")
             images = []
             for item in message["body"].get("attachments") or []:
@@ -51,18 +69,51 @@ class MaxBot(MaxAPI):
                     images.append({"type": "image", "payload": {key: src[key]}})
             if not images:
                 raise MaxError("Нет фото для обновления")
-            payload["attachments"] = images
+            payload["attachments"] = images + ([self.keyboard(self.deal_rows(pid, counts, closed))] if pid else [])
         async with self.edit_lock:
             await asyncio.sleep(max(0, self.next_edit - monotonic()))
             self.next_edit = monotonic() + 0.55
             await self.request("PUT", "/messages", payload, message_id=mid)
 
+    async def post_navigator(self, photo=None):
+        image = await self.upload((await self.bot.download(photo)).getvalue()) if photo else None
+        return await self.say(await self.resolve(), NAV_TEXT, image=image, channel=True,
+            rows=[[url_button(NAV_LABEL, self.search_url())]])
+
+    async def find_results(self, uid, d, *, initial=False):
+        rows = []
+        text = PROMPT
+        if not initial:
+            posts = await self.db.find_deals(d.get("query", ""), category=d.get("category"), district=d.get("district"))
+            async def link(post):
+                try:
+                    if not post["max_message_id"]:
+                        return tg_link(self.config.channel, post)
+                    msg = await self.request("GET", f"/messages/{post['max_message_id']}")
+                    url = msg.get("url")
+                    if url and url.startswith("https://"):
+                        return url
+                except Exception:
+                    pass
+                return tg_link(self.config.channel, post)
+            links = await asyncio.gather(*(link(post) for post in posts))
+            rows = [[url_button((result_label(post) + (" (TG)" if "t.me/" in url else ""))[:120], url)] for post, url in zip(posts, links) if url]
+            text = f"Найдено: {len(rows)} (до 10 свежих скидок)" if rows else EMPTY
+            if request_text(d):
+                text += "\n" + request_text(d)
+            if not rows:
+                rows.append([cb_button(kb.ASK, d["pid"]+":ask")])
+        options = [cb_button(label, d["pid"]+":filter:"+action) for label, action in filters()]
+        rows.extend(options[i:i+2] for i in range(0, len(options), 2))
+        return await self.say(uid, text, rows=rows)
+    
     async def reaction(self, cb, uid, mid):
         action, pid = cb["payload"].split(":", 1)
         async def answer(text):
             with suppress(Exception):
                 await self.request("POST", "/answers", {"notification": text},
                                    callback_id=cb["callback_id"])
+        award = None
         async with locks[hash(pid) % len(locks)]:
             post = await self.db.lookup(pid)
             if not post or not mid or mid != post["max_message_id"] or post["kind"] != "deal":
@@ -72,7 +123,18 @@ class MaxBot(MaxAPI):
             if (await self.db.counts(pid))[1] >= GONE_LIMIT:
                 return await answer("Акция уже закрыта")
             try:
-                added, _, _, award = await self.db.vote(pid, -uid, action)
+                if action == "report":
+                    count = await self.db.report(pid, -uid)
+                    added = True
+                    if count == 3:
+                        case = await self.db.case(pid)
+                        if case:
+                            await answer("Жалоба принята")
+                            self.db.outbox_ready.set()
+                            return await deliver(self.bot, self.db, self.config.admin_id, case)
+                        await request_review(self.bot, self.db, self.config, pid)
+                else:
+                    added, _, _, award = await self.db.vote(pid, -uid, action)
             except ValueError as exc:
                 return await answer(str(exc))
             await answer("Голос принят" if added else "Твой голос уже учтён")
@@ -85,8 +147,10 @@ class MaxBot(MaxAPI):
         if photo:
             raw = photo.data if hasattr(photo, "data") else (await self.bot.download(photo)).getvalue()
             image = await self.upload(raw)
-        buttons = [("🔥 Поймал халяву!", "caught:" + pid), ("💨 Уже разобрали", "gone:" + pid)] if photo else [("👀 Я видел это!", "tip:" + pid)]
-        result = await self.say(cid, max_text(body), buttons, image, channel=True)
+        rows = self.deal_rows(pid) if photo else [[cb_button("👀 Я видел это!", "tip:"+pid)],
+            [url_button("🔍 Поиск / ➕ Закинуть", self.search_url())]]
+        result = await self.say(cid, compact(body) if photo else clean(body), image=image,
+                                channel=True, rows=rows, html=bool(photo))
         return result["message"]["body"]["mid"]
 
     async def forward(self, row):
@@ -160,7 +224,7 @@ class MaxBot(MaxAPI):
             return
         action = cb.get("payload") or ""
         recipient = msg.get("recipient") or {}
-        if action.startswith(("caught:", "gone:")) and recipient.get("chat_type") == "channel":
+        if action.startswith(("caught:", "gone:", "report:")) and recipient.get("chat_type") == "channel":
             return await self.reaction(cb, uid, (msg.get("body") or {}).get("mid"))
         if cb:
             with suppress(Exception):
@@ -177,8 +241,12 @@ class MaxBot(MaxAPI):
             if await self.db.banned(-uid):
                 return await self.say(uid, DENIED)
             xp = await self.db.register(-uid, name + " · MAX")
-            if kind == "bot_started" or text in ("/start", "/cancel"):
+            if (kind == "bot_started" and event.get("payload") == "search") or text == "/start search":
+                action = "find"
+            elif kind == "bot_started" or text in ("/start", "/cancel"):
                 action = "home"
+            elif text == kb.FIND:
+                action = "find"
             try:
                 await self.step(person, xp, action, text, body.get("attachments") or [])
             except Exception as exc:
@@ -191,7 +259,7 @@ class MaxBot(MaxAPI):
         for key in list(self.states):
             if self.states[key]["expires"] < now:
                 self.states.pop(key)
-        if action in ("home", "profile", "help", "deal", "search") or action.startswith("tip:"):
+        if action in ("home", "profile", "help", "deal", "search", "find") or action.startswith("tip:"):
             self.states.pop(uid, None)
             if action == "profile":
                 return await self.say(uid, profile(*await self.db.stats(-uid)), MENU)
@@ -206,9 +274,9 @@ class MaxBot(MaxAPI):
         d["expires"] = now + 1800
         pid = d["pid"]
 
-        async def ask(step, prompt, buttons=(), image=None):
+        async def ask(step, prompt, buttons=(), image=None, html=False):
             options = [(label, pid + ":" + code) for label, code in buttons] + [(kb.STOP, pid + ":cancel")]
-            await self.say(uid, prompt, options, image)
+            await self.say(uid, prompt, options, image, **({"html": True} if html else {}))
             d["step"] = step
 
         async def categories():
@@ -219,8 +287,34 @@ class MaxBot(MaxAPI):
             body = caption(d, user, xp)
             image = await self.upload(d["photo"].data) if "photo" in d else None
             d["body"] = body
-            await ask("preview", max_text(body), [("✅ Опубликовать", "publish")], image)
+            await ask("preview", compact(body) if image else clean(body), [("✅ Опубликовать", "publish")], image, html=bool(image))
 
+        if action == "find":
+            d["step"] = "find"
+            return await self.find_results(uid, d, initial=True)
+        if d.get("step") == "find":
+            if action and not action.startswith(pid + ":"):
+                return await self.say(uid, "Кнопка устарела. Открой поиск заново.", MENU)
+            choice = action.partition(":")[2]
+            if choice == "filter:add":
+                d.clear()
+                d.update(pid=pid, expires=now+1800)
+                return await categories()
+            if choice == "ask":
+                query = request_text(d)
+                d.clear()
+                d.update(pid=pid, expires=now+1800)
+                if query:
+                    d["query"] = query
+                    return await categories()
+                return await ask("query", "Что ищешь и какой бюджет?")
+            if choice.startswith("filter:"):
+                select(d, choice[7:])
+            elif not choice and 1 <= len(text) <= 350:
+                d["query"] = text
+            else:
+                return await self.say(uid, "Введите запрос до 350 символов.")
+            return await self.find_results(uid, d)
         if action == "deal":
             return await categories()
         if action == "search":

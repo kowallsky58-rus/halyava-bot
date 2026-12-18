@@ -64,9 +64,9 @@ class MaxTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.db.stats(-42))[0]["xp"], 80)
         self.assertEqual((await self.db.stats(42))[0]["xp"], 0)
         self.assertEqual((await self.db._one("SELECT mid FROM max_outbox"))[0], "mx1")
-        self.assertIn(CHANNEL_FOOTER, self.tg.send_photo.await_args.kwargs["caption"])
+        self.assertNotIn(CHANNEL_FOOTER, self.tg.send_photo.await_args.kwargs["caption"])
         channel = next(c.args[2] for c in self.mx.request.await_args_list if c.kwargs.get("chat_id") == -8)
-        self.assertTrue(channel["text"].endswith("@se14899999_bot"))
+        self.assertEqual(len(channel["text"].splitlines()), 4)
         self.assertEqual(channel["attachments"][0]["type"], "image")
 
     async def test_block_and_unban(self):

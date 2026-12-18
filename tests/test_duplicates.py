@@ -68,8 +68,8 @@ class Duplicates(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.db.stats(1))[0]["xp"], 50)
         await self.confirm(-2)
         self.assertEqual(await self.db.counts("first"), (2, 0, 0))
-        self.assertIn("Поймали: 2 чел.", self.mx.edit_deal.await_args.args[1])
-        self.assertIn("Поймали: 2 чел.", self.bot.edit_message_caption.await_args.kwargs["caption"])
+        self.assertIn("ДВИЖ (2)", self.mx.edit_deal.await_args.args[1])
+        self.assertIn("ДВИЖ (2)", self.bot.edit_message_caption.await_args.kwargs["caption"])
 
     async def test_prior_vote(self):
         await self.db.vote("first", 2, "caught")

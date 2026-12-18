@@ -6,6 +6,7 @@ import aiosqlite
 from time import time
 
 from texts import RANKS
+from compact_posts import fields
 
 
 class ReportDenied(ValueError):
@@ -95,6 +96,10 @@ class Database:
     async def __aenter__(self):
         self.conn = await aiosqlite.connect(self.path)
         self.conn.row_factory = sqlite3.Row
+        await self.conn.create_function("fold", 1, lambda s: (s or "").casefold().replace("ё", "е"))
+        from keyboards import CATEGORIES
+        labels = {tag: label for label, tag in CATEGORIES.values()}
+        await self.conn.create_function("category_text", 1, lambda s: (s or "") + " " + labels.get(s, ""))
         try:
             await self.conn.executescript(SCHEMA)
             # Rebuild the old users table to remove CHECK(xp >= 0).
@@ -144,6 +149,13 @@ class Database:
                     await self.conn.execute("""UPDATE posts SET buttons_ready=0,max_dirty=1
                         WHERE id IN (SELECT post FROM votes GROUP BY post
                         HAVING SUM(action='caught')>=2 OR SUM(action='gone')>=?)""", (GONE_LIMIT,))
+                if "title" not in names:
+                    await self.conn.execute("UPDATE posts SET buttons_ready=0,max_dirty=1 WHERE kind='deal'")
+                for name in ("title", "location", "district", "category"):
+                    if name not in names:
+                        await self.conn.execute(f"ALTER TABLE posts ADD COLUMN {name} TEXT")
+                for row in await self.conn.execute_fetchall("SELECT id,body FROM posts WHERE kind='deal' AND title IS NULL"):
+                    await self._index_deal(row["id"], row["body"])
                 vote_cols = await self.conn.execute_fetchall("PRAGMA table_info(votes)")
                 if not any(c["name"] == "action" and c["pk"] for c in vote_cols):
                     await self.conn.execute("ALTER TABLE votes RENAME TO votes_old")
@@ -218,6 +230,8 @@ class Database:
         await self.conn.execute(
             "INSERT INTO posts(id,author,kind,body,channel,message,buttons_ready,tg_message_id,max_message_id,created_at) "
             "VALUES(?,?,?,?,?,?,1,?,?,CURRENT_TIMESTAMP)", (pid, uid, kind, body, channel, message, message, mid))
+        if kind == "deal":
+            await self._index_deal(pid, body)
         if self.max_client is not None:
             await self.conn.execute("INSERT INTO max_outbox(post,photo,mid) VALUES(?,?,?)",
                                     (pid, None if mid else photo, mid))
@@ -289,6 +303,30 @@ class Database:
         AND NOT EXISTS (SELECT 1 FROM penalties WHERE post=posts.id)
         AND (SELECT COUNT(*) FROM votes WHERE post=posts.id AND action='gone') < ?"""
 
+    async def _index_deal(self, pid, body):
+        data = fields(body)
+        if data:
+            await self.conn.execute("UPDATE posts SET title=?, location=?, district=?, category=? WHERE id=?",
+                (*(data[key] for key in ("title", "location", "district", "category")), pid))
+
+    async def find_deals(self, query="", *, category=None, district=None, maximum=False):
+        sql = """SELECT * FROM posts WHERE kind='deal'
+            AND NOT EXISTS (SELECT 1 FROM penalties WHERE post=posts.id)
+            AND (SELECT COUNT(*) FROM votes WHERE post=posts.id AND action='gone') < ?
+            AND title IS NOT NULL"""
+        params = [GONE_LIMIT]
+        if maximum:
+            sql += " AND max_message_id IS NOT NULL"
+        for word in query.split():
+            sql += " AND (" + " OR ".join(f"instr(fold({key}), fold(?))>0" for key in ("title","location","district","category_text(category)")) + ")"
+            params.extend([word]*4)
+        for key, value in (("category", category), ("district", district)):
+            if value:
+                sql += f" AND fold({key})=fold(?)"
+                params.append(value)
+        async with self.lock:
+            return await self.conn.execute_fetchall(sql+" ORDER BY created_at DESC, rowid DESC LIMIT 10", params)
+
     async def active_deals(self):
         async with self.lock:
             return await self.conn.execute_fetchall(
@@ -333,7 +371,7 @@ class Database:
             counts = await self._one(
                 "SELECT SUM(action='caught'), SUM(action='gone') FROM votes WHERE post=?", pid)
             if cursor.rowcount:
-                changed = (action == "caught" and counts[0] >= 2) or counts[1] >= GONE_LIMIT
+                changed = True
                 await self.conn.execute("""UPDATE posts SET buttons_ready=0,
                     max_dirty=max_dirty OR ? WHERE id=?""", (changed, pid))
             return bool(cursor.rowcount), counts[0], counts[1], awarded
@@ -388,6 +426,7 @@ class Database:
                 await self.conn.execute("""
                     INSERT INTO penalties(post,strike_no,photo)
                     SELECT ?,strikes,? FROM users WHERE id=?""", (pid, photo, author))
+            await self.conn.execute("UPDATE posts SET buttons_ready=0,max_dirty=CASE WHEN kind='deal' THEN 1 ELSE 0 END WHERE id=?", (pid,))
             return count
 
     async def forgive(self, pid):

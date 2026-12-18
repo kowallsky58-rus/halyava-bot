@@ -129,20 +129,25 @@ class MaxAPI:
             return {"token": data["token"]}
         return {"photos": data["photos"]}
 
-    async def say(self, uid, text, buttons=(), image=None, *, channel=False):
+    @staticmethod
+    def keyboard(rows):
+        return {"type": "inline_keyboard", "payload": {"buttons": rows}}
+
+    async def say(self, uid, text, buttons=(), image=None, *, channel=False, rows=None, html=False):
         attachments = []
         if image:
             attachments.append({"type": "image", "payload": image})
         if buttons:
             rows = [[{"type": "callback", "text": label, "payload": value}]
                     for label, value in buttons]
-            attachments.append({"type": "inline_keyboard", "payload": {"buttons": rows}})
+        if rows:
+            attachments.append(self.keyboard(rows))
         target = {"chat_id": uid} if channel else {"user_id": uid}
         for delay in (0, 1, 2, 4, 8):
             await asyncio.sleep(delay)
             try:
                 return await self.request("POST", "/messages",
-                    {"text": text, "attachments": attachments}, **target)
+                    {"text": text, "attachments": attachments, **({"format": "html"} if html else {})}, **target)
             except MaxError as exc:
                 if str(exc) != "attachment.not.ready" or delay == 8:
                     raise

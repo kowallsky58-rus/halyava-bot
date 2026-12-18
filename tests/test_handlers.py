@@ -24,5 +24,5 @@ class ChannelTests(unittest.IsolatedAsyncioTestCase):
         bot.send_message.assert_awaited_once()
         self.assertIn("Охотник", bot.send_message.await_args.args[1])
         edits = bot.edit_message_caption.await_args_list
-        self.assertEqual(edits[-2].kwargs["caption"], "Пальто\n\n" + CHANNEL_FOOTER)
-        self.assertEqual(edits[-1].kwargs["caption"], "❌ УЖЕ РАЗОБРАЛИ · Полка пуста\n\n<s>Пальто</s>\n\n" + CHANNEL_FOOTER)
+        self.assertEqual(edits[-2].kwargs["caption"], "Пальто")
+        self.assertEqual(edits[-1].kwargs["caption"], "❌ РАЗОБРАНО | <s>Пальто</s>")

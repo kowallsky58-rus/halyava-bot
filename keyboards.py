@@ -3,6 +3,7 @@ from aiogram.types import (InlineKeyboardButton, InlineKeyboardMarkup,
 
 from texts import CHANNEL_BOT
 
+FIND = "🔍 Найти скидку"
 ADD = "🔥 Закинуть халяву"
 ASK = "🙏 Позвать халяву"
 ME = "🏆 Мой профиль"
@@ -18,7 +19,7 @@ def reply(*rows):
                                          for row in rows], resize_keyboard=True)
 
 
-menu = reply([ADD, ASK], [ME])
+menu = reply([FIND], [ADD, ASK], [ME])
 cancel = reply([STOP])
 areas = reply(DISTRICTS[:2], DISTRICTS[2:4], DISTRICTS[4:], [STOP])
 
@@ -53,9 +54,9 @@ def report_button(count):
     return f"⚠️ Фейк / Спам ({count})", "report"
 
 
-def with_bot_link(markup):
+def with_bot_link(markup, bot_name=CHANNEL_BOT):
     markup.inline_keyboard.append([InlineKeyboardButton(
-        text="➕ Закинуть скидку / Позвать халяву", url=f"https://t.me/{CHANNEL_BOT}")])
+        text="🔍 Поиск / ➕ Закинуть", url=f"https://t.me/{bot_name}?start=search")])
     return markup
 
 
@@ -63,13 +64,18 @@ def search(pid, bot_name, reports=0):
     markup = inline(pid, report_button(reports))
     markup.inline_keyboard.insert(0, [InlineKeyboardButton(
         text="👀 Я видел это!", url=f"https://t.me/{bot_name}?start=tip_{pid}")])
-    return with_bot_link(markup)
+    return with_bot_link(markup, bot_name or CHANNEL_BOT)
 
 
-def reactions(pid, caught=0, gone=0, reports=0):
+def reactions(pid, caught=0, gone=0, reports=0, bot_name=CHANNEL_BOT):
     from database import GONE_LIMIT
-    if gone >= GONE_LIMIT:
-        return with_bot_link(inline(pid))
-    markup = inline(pid, (f"🔥 Поймал халяву! ({caught})", "caught"),
-                   (f"💨 Уже разобрали ({gone})", "gone"), report_button(reports))
-    return with_bot_link(markup)
+    markup = InlineKeyboardMarkup(inline_keyboard=[])
+    if gone < GONE_LIMIT:
+        markup.inline_keyboard.append([InlineKeyboardButton(text=label, callback_data=f"{action}:{pid}")
+            for label, action in ((f"🔥 {caught}", "caught"), (f"💨 {gone}", "gone"), (f"⚠️ {reports}", "report"))])
+    return with_bot_link(markup, bot_name)
+
+
+def navigator(bot_name):
+    return InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(
+        text="🔍 Найти нужную скидку / Фильтр по районам", url=f"https://t.me/{bot_name}?start=search")]])

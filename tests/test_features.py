@@ -127,8 +127,8 @@ class Features(unittest.IsolatedAsyncioTestCase):
         self.bot.send_photo.assert_awaited_once_with(99, "pic", caption="Описание")
         self.bot.delete_message.assert_awaited_once_with(-1001, 7)
         buttons = self.bot.edit_message_caption.await_args.kwargs["reply_markup"].inline_keyboard
-        self.assertEqual(buttons[-2][0].text, "⚠️ Фейк / Спам (2)")
-        self.assertIn("(1)", buttons[1][0].text)
+        self.assertEqual(buttons[0][2].text, "⚠️ 2")
+        self.assertEqual(buttons[0][1].text, "💨 1")
         self.assertEqual(await self.db.backlog(), [])
 
     async def test_migration(self):

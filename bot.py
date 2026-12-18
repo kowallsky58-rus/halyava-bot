@@ -11,7 +11,7 @@ import keyboards as kb
 import publishing
 from config import Config, ROOT
 from database import Database
-from handlers import channel_callbacks, post_deal, request_deal, start_profile
+from handlers import channel_callbacks, post_deal, request_deal, start_profile, deal_search
 
 
 async def fallback(message: Message, state):
@@ -27,7 +27,7 @@ async def main():
     dp = Dispatcher(events_isolation=SimpleEventIsolation())
     dp.message.outer_middleware(moderation.guard)
     dp.callback_query.outer_middleware(moderation.guard)
-    dp.include_routers(moderation.router, request_deal.links, start_profile.router, post_deal.entry,
+    dp.include_routers(moderation.router, deal_search.router, request_deal.links, start_profile.router, post_deal.entry,
                        request_deal.entry, post_deal.router, request_deal.router,
                        publishing.router, channel_callbacks.router)
     request_deal.router.message.register(fallback, F.chat.type == "private")

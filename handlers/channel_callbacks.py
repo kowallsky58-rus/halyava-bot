@@ -52,6 +52,8 @@ async def vote(callback: CallbackQuery, db, config=None, bot_name=None):
                     reply_markup=kb.search(pid, bot_name, reports))
             except TelegramAPIError:
                 logging.warning("Ошибка обновления запроса %s", pid)
+            else:
+                await db.mark(pid, "buttons_ready")
             return
         await refresh(callback.bot, db, pid)
     await reward_notice(callback.bot, db, post, award)
